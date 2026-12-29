@@ -63,7 +63,8 @@ const CREDIT_SECS: f64 = 6.0;
 /// would take the clicks meant for what's around the pill.
 pub(super) const CARD: bool = cfg!(windows);
 const PILL_REST: f32 = 216.0;
-const PILL_OPEN: f32 = 290.0 + if CARD { 26.0 } else { 0.0 };
+// Extra 26 pt for the one-click Full window arrow on the extended pill.
+const PILL_OPEN: f32 = 290.0 + 26.0 + if CARD { 26.0 } else { 0.0 };
 const PILL_HEIGHT: f32 = 56.0;
 /// As wide as the open pill, so it only grows up or down.
 const CARD_SIZE: Vec2 = vec2(PILL_OPEN, 252.0);
@@ -681,6 +682,13 @@ pub struct Mini {
     /// maximized): eframe only notes the normal place when it saves, and keeps its last one
     /// while maximized, which would be the small one.
     repaired: Option<(Place, bool)>,
+    /// Short post-exit guard (deadline in app seconds) so XWayland/Mutter cannot drop
+    /// `Maximized(true)` after leaving the mini player and snap back to a small corner window.
+    /// Cleared immediately if the user minimizes, enters fullscreen, or re-enters mini player.
+    enforce_max_until: Option<f64>,
+    /// Short post-exit focus retry (deadline, next_try_at) so returning from the mini player
+    /// keeps keyboard focus in the main window on X11/XWayland without stealing it later.
+    refocus_pending: Option<(f64, f64)>,
 }
 
 impl Mini {
@@ -754,6 +762,8 @@ impl Mini {
             asked_from: None,
             small: None,
             repaired: None,
+            enforce_max_until: None,
+            refocus_pending: None,
         }
     }
 
@@ -1200,6 +1210,8 @@ impl Mini {
         }
         let to_mini = !self.on;
         if to_mini {
+            self.enforce_max_until = None;
+            self.refocus_pending = None;
             VIDEO.store(video, std::sync::atomic::Ordering::Relaxed);
         }
         // The switch keeps the full window's place from here.
@@ -1261,7 +1273,42 @@ impl Mini {
         }
         // Full screen fills the monitor whatever the zoom: no minimum then.
         let fullscreen = fullscreen || ctx.input(|i| i.viewport().fullscreen == Some(true));
-        if !self.on && self.switch.is_none() && !minimized && !fullscreen {
+        if minimized || fullscreen {
+            // Always honor standard minimize and fullscreen immediately.
+            self.enforce_max_until = None;
+            self.refocus_pending = None;
+        }
+        if let Some((until, next_try)) = self.refocus_pending {
+            let focused = ctx.input(|i| i.focused || i.viewport().focused == Some(true));
+            if focused || now >= until || self.on || self.switch.is_some() {
+                self.refocus_pending = None;
+            } else if maximized && now >= next_try {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                // Retry at most once more ~180 ms later if Mutter still hasn't handed back focus.
+                self.refocus_pending = Some((until, now + 0.18));
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        let enforcing_max = !self.on
+            && self.switch.is_none()
+            && !minimized
+            && !fullscreen
+            && match self.enforce_max_until {
+                Some(until) if now < until => true,
+                Some(_) => {
+                    self.enforce_max_until = None;
+                    false
+                }
+                None => false,
+            };
+        if enforcing_max {
+            if !maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if !self.on && self.switch.is_none() && !minimized && !fullscreen {
             self.keep_full_place(ctx, maximized);
             if !maximized {
                 self.grow_full(ctx, now);
@@ -1281,8 +1328,8 @@ impl Mini {
             Step::Unmaximize => {
                 let down = ctx.input(|i| i.viewport().maximized != Some(true));
                 // Its normal place, at once: closing before the next step still saves it.
-                if down {
-                    self.full = Place::current(ctx).map(|p| (self.full_place(p, frame(ctx)), true));
+                if down && let Some(p) = Place::current(ctx).filter(|p| !too_small(p.size())) {
+                    self.full = Some((self.full_place(p, frame(ctx)), true));
                 }
                 (down || waited > 0.5).then_some(Step::Resize)
             }
@@ -1290,8 +1337,15 @@ impl Mini {
             Step::Restore => {
                 #[cfg(target_os = "macos")]
                 titlebar::set_mini(false);
-                let now_place = Place::current(ctx);
-                Some(self.restore_full(ctx, now_place, frame(ctx)))
+                // On X11/XWayland/Wayland, give the window manager a brief beat to apply
+                // Decorations(true) and cleared MaxInnerSize before sending Maximized(true),
+                // otherwise Mutter can drop maximize and leave a small corner window.
+                if !cfg!(windows) && waited < 0.06 {
+                    None
+                } else {
+                    let now_place = Place::current(ctx);
+                    Some(self.restore_full(ctx, now_place, frame(ctx)))
+                }
             }
             Step::Rescale(target) => (scale.is_some_and(|s| (s - target.scale).abs() < 0.01) || waited > 0.6).then(|| {
                 self.limits(ctx, to_mini);
@@ -1302,11 +1356,16 @@ impl Mini {
             Step::Settle(size) => {
                 let done = match size {
                     Some(size) => (ctx.content_rect().size() - size).length() < 2.0,
-                    None => ctx.input(|i| i.viewport().maximized == Some(true)),
+                    None => ctx.input(|i| i.viewport().maximized == Some(true)) && !too_small(ctx.content_rect().size()),
                 };
-                // On Wayland, a Maximized(true) sent right after restoring decorations can
-                // occasionally be ignored; retry once after a short beat so it reliably maximizes.
-                if size.is_none() && !done && waited > 0.15 && waited < 0.25 {
+                // On Wayland/XWayland, a Maximized(true) sent right after restoring decorations
+                // can occasionally be ignored; retry once after a short beat if still unmaximized.
+                if size.is_none()
+                    && !done
+                    && waited > 0.18
+                    && waited < 0.25
+                    && ctx.input(|i| i.viewport().maximized != Some(true))
+                {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
                 }
                 let timeout = if size.is_none() { 1.2 } else { 0.4 };
@@ -1315,9 +1374,16 @@ impl Mini {
                     self.on = to_mini;
                     if !to_mini {
                         self.restored_max = self.full.take().map(|(p, _)| p);
+                        self.enforce_max_until = Some(now + 1.5);
+                        self.refocus_pending = Some((now + 0.7, now + 0.12));
                         if ctx.input(|i| i.viewport().maximized != Some(true)) {
                             ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
                         }
+                        // Return keyboard focus to the main window immediately after leaving the pill.
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    } else {
+                        self.enforce_max_until = None;
+                        self.refocus_pending = None;
                     }
                     self.switch = None;
                     self.shown_at = now;
@@ -1449,7 +1515,11 @@ impl Mini {
         }
         if to_mini {
             self.up_next_lift = None;
-            self.full = now_place.map(|p| (self.full_place(p, full_frame), self.was_maximized));
+            if let Some(p) = now_place.filter(|p| !too_small(p.size())) {
+                self.full = Some((self.full_place(p, full_frame), self.was_maximized));
+            } else if self.full.is_none() {
+                self.full = now_place.map(|p| (self.full_place(p, full_frame), self.was_maximized));
+            }
             let target = match (self.place(), now_place) {
                 // Test runs stay off-screen, where they are; YTM_MINI_W tries other widths.
                 (_, Some(here)) if std::env::var_os("YTM_BACKGROUND").is_some() => {
@@ -1477,8 +1547,10 @@ impl Mini {
             self.card = false;
             set_level(ctx, false);
             if pill_now() {
-                // Wait a frame: the decorations the pill took off have to be back
-                // before the window is maximized, avoiding a small intermediate popup.
+                // Lift the mini player's MaxInnerSize immediately alongside Decorations(true),
+                // then wait briefly before maximizing so XWayland/Mutter doesn't drop maximize
+                // and snap back to a small corner window.
+                self.limits(ctx, false);
                 return Step::Restore;
             }
             self.restore_full(ctx, now_place, full_frame)
@@ -1976,7 +2048,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
     let was = ctx.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(PILL_REST);
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_rect(r, was, alignment).contains(p));
     // The keyboard opens it too, or Tab would land on buttons nobody can see.
-    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["prev", "play", "next", "lyrics", "card", "close"].iter().any(|k| pill_btn(k) == f));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["prev", "play", "next", "lyrics", "card", "full", "close"].iter().any(|k| pill_btn(k) == f));
     let active = over || focused || card_on;
     // A toast takes the text's place, with the pill opened for the room, until it's pointed at.
     let toast = app.toast.as_ref().filter(|_| !active).map(|(msg, _)| msg.clone());
@@ -2074,7 +2146,8 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
         }
     }
     if bg_alpha > 0.001 {
-        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(0.18 * bg_alpha)), egui::StrokeKind::Inside);
+        let rim = if theme::light() { Color32::from_white_alpha((115.0 * bg_alpha) as u8) } else { Color32::from_white_alpha((40.0 * bg_alpha) as u8) };
+        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
     }
 
     // One fades out before the other fades in, inside the shape as it grows.
@@ -2134,11 +2207,12 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     }
 
     // Title and artists, making room for the buttons as they slide out. The collapsed
-    // pill's mic takes one more button's room there (the card's capsule has its own).
+    // pill makes room for its mic and Full window buttons (the card header has its own).
     let shift = if CARD { 26.0 } else { 0.0 };
     let extra = if in_card { 0.0 } else { 26.0 };
+    let expand_pad = if in_card { 0.0 } else { 26.0 };
     let x0 = c.x + 30.0;
-    let text_w = (rect.right() - 14.0 - (126.0 + shift + extra) * reveal - x0).max(10.0);
+    let text_w = (rect.right() - 14.0 - (126.0 + shift + extra + expand_pad) * reveal - x0).max(10.0);
     let cy = rect.center().y;
     // The pill's lyric line: Lucid's look whatever theme the app uses, opening when the
     // lyrics are on and the pointer is away while the title and artists slide up out of it.
@@ -2205,15 +2279,22 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     let right = rect.right();
     // Which way it'll open from here, while the window is the pill's.
     let up = if app.mini.card { app.mini.up } else { app.mini.opens_up(&ctx) };
-    let mut buttons = vec![(113.0 + shift + extra, icon::SKIP_BACK, "prev", tr!("ui-previous")), (47.0 + shift + extra, icon::SKIP_FORWARD, "next", tr!("ui-next")), (21.0, icon::X, "close", tr!("ui-close"))];
+    let mut buttons = vec![
+        (113.0 + shift + extra + expand_pad, icon::SKIP_BACK, "prev", tr!("ui-previous")),
+        (47.0 + shift + extra + expand_pad, icon::SKIP_FORWARD, "next", tr!("ui-next")),
+        (21.0, icon::X, "close", tr!("ui-close")),
+    ];
+    if !in_card {
+        // One-click arrow back to the full main window (maximized).
+        buttons.push((47.0, icon::MAXIMIZE_2, "full", "Full window (Ctrl+M)"));
+    }
     if CARD {
         let (glyph, name) = if in_card { (icon::CHEVRON_UP, tr!("player-less")) } else if up { (icon::CHEVRON_UP, tr!("player-more")) } else { (icon::CHEVRON_DOWN, tr!("player-more")) };
-        buttons.push((47.0, glyph, "card", name));
+        buttons.push((47.0 + expand_pad, glyph, "card", name));
     }
     if !in_card {
-        // Left of the expand chevron: prev, play, next, lyrics, more, close. The mic
-        // takes the card button's slot where there is no card button (Linux/macOS).
-        buttons.push((47.0 + shift, icon::MIC_VOCAL, "lyrics", tr!("settings-lyrics")));
+        // Left of the Full window arrow: prev, play, next, lyrics, [card], full, close.
+        buttons.push((47.0 + shift + expand_pad, icon::MIC_VOCAL, "lyrics", tr!("settings-lyrics")));
     }
     for (dx, glyph, key, name) in buttons {
         let center = pos2(right - dx, cy);
@@ -2224,19 +2305,25 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
         }
         let active_lyrics = key == "lyrics" && app.mini.lyrics;
         let color = if active_lyrics { app.accent_color() } else if hot { theme::text() } else { theme::text_dim() };
-        icon_at(ui, center, glyph, if key == "close" { 13.0 } else { 16.0 }, color.gamma_multiply(reveal));
+        let gsize = match key {
+            "close" => 13.0,
+            "full" => 13.5,
+            _ => 16.0,
+        };
+        icon_at(ui, center, glyph, gsize, color.gamma_multiply(reveal));
         if resp.clicked() {
             match key {
                 "prev" if enabled => app.prev(),
                 "next" if enabled => app.next(),
                 "lyrics" => app.mini.lyrics = !app.mini.lyrics,
                 "card" => app.mini.set_card(&ctx, !in_card),
+                "full" => app.actions.push(Action::Mini(false)),
                 "close" => close_window(app, &ctx),
                 _ => {}
             }
         }
     }
-    let center = pos2(right - 80.0 - shift - extra, cy);
+    let center = pos2(right - 80.0 - shift - extra - expand_pad, cy);
     let resp = button(ui, center, "play", if app.playing() { tr!("ui-pause") } else { tr!("ui-play") });
     ui.painter().circle_filled(center, 15.0, if theme::light() { theme::text() } else { Color32::WHITE }.gamma_multiply(reveal));
     play_glyph(app, ui, center, 0.82, theme::on_text().gamma_multiply(reveal), now);
