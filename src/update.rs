@@ -29,10 +29,12 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 mod appimage;
 
+pub const REPO_SLUG: &str = "harshvnsjais-bit/Bitchord-Desktop-Revived";
 const LATEST: &str = "https://api.github.com/repos/harshvnsjais-bit/Bitchord-Desktop-Revived/releases/latest";
 const ALL_RELEASES: &str = "https://api.github.com/repos/harshvnsjais-bit/Bitchord-Desktop-Revived/releases";
 const BY_TAG: &str = "https://api.github.com/repos/harshvnsjais-bit/Bitchord-Desktop-Revived/releases/tags/v";
 pub const RELEASES: &str = "https://github.com/harshvnsjais-bit/Bitchord-Desktop-Revived/releases";
+pub const LATEST_PAGE: &str = "https://github.com/harshvnsjais-bit/Bitchord-Desktop-Revived/releases/latest";
 
 /// Release notes by version: `None` while fetching or when there are none.
 type Notes = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
@@ -184,6 +186,8 @@ pub fn package_step() -> &'static str {
         tr!("window-package-rpm")
     } else if appimage() {
         tr!("window-package-appimage")
+    } else if !installed() && portable_dir().is_none() && !packaged() {
+        "This is a local build. Open Releases to download the new installer."
     } else {
         tr!("window-package-download")
     }
@@ -482,12 +486,18 @@ impl Updater {
             return Ok(State::Available { url: release_page(tag), version, missing: None });
         }
         let portable = portable_dir().is_some();
+        let self_update = installed() || portable;
         let want = asset_name(&version);
         let is_image = appimage() && !pacman();
-        // The .rpm never replaces itself either: only the package notice, like the .deb.
-        let notify_only = deb() || pacman() || rpm() || is_image;
+        // Package-managed copies and raw local dev builds never overwrite themselves:
+        // they notify with a direct link to the release asset or release page.
+        let notify_only = deb() || pacman() || rpm() || is_image || !self_update;
         let supported_image = is_image && cfg!(target_arch = "x86_64");
         let (asset, url) = match release_asset(&release, tag, &version, &want, supported_image, notify_only)? {
+            ReleaseAsset::Notice(State::UpToDate) if !self_update && !packaged() => {
+                log::info!("update: {version} is out (local build — linking release page)");
+                return Ok(State::Available { version, url: release_page(tag), missing: None });
+            }
             ReleaseAsset::Notice(state) => return Ok(state),
             ReleaseAsset::Download { asset, url } => (asset, url),
         };

@@ -1806,6 +1806,8 @@ pub struct Backend {
     prefetch_for: Arc<std::sync::Mutex<PrefetchFor>>,
     /// The listener's hi-res addons, in the order their links were given.
     hires: Arc<std::sync::RwLock<Vec<Arc<hires::Client>>>>,
+    /// Per-addon quality overrides keyed by normalized addon link.
+    hires_qualities: Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>,
     /// Which upgrade attempts hold the "Upgrading quality" indicator: aggregate, so
     /// an overlapping attempt (a manual ask during the automatic one) ending can't
     /// clear the one still preparing.
@@ -1843,6 +1845,11 @@ pub struct Backend {
     /// `remember` cache). A full map is cleared, like `reverted` above — the rows are
     /// only a shortcut, and the metadata path still finds any of them.
     addon_rows: Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<hires::Client>, hires::Candidate)>>>,
+    /// Bounded 5-minute cache for complete (zero-failure) Addons searches so switching
+    /// tabs or repeating a recent query is instant without hammering free addon hosts.
+    addon_search_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<Track>, usize)>>>,
+    /// When true (Incognito mode), playback and watchtime are never reported to YouTube Music.
+    incognito: Arc<std::sync::atomic::AtomicBool>,
     /// Song versions of music videos looked up this session (`None`: there's none), by
     /// video and whether the account has Premium (which gets YouTube's own pairs). One
     /// cell each, so a prefetch and the play of the same video share a lookup.
@@ -1912,7 +1919,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), tv_excluded: Default::default(), prefetch_for: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), tv_excluded: Default::default(), prefetch_for: Default::default(), hires: Default::default(), hires_qualities: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), addon_search_cache: Default::default(), incognito: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -4089,7 +4096,15 @@ impl Backend {
         }
     }
 
+    pub fn set_incognito(&self, on: bool) {
+        self.incognito.store(on, Ordering::Relaxed);
+    }
+
     fn spawn_report_play(&self, id: String, generation: u64) {
+        if self.incognito.load(Ordering::Relaxed) {
+            log::debug!("incognito: skipping YouTube Music history report for {id}");
+            return;
+        }
         let this = self.clone();
         self.rt.spawn(async move {
             // The player request needs the current signatureTimestamp, or YouTube
@@ -4529,15 +4544,22 @@ impl Backend {
         }
         // As the setting is now: a change while this one downloads is for the next.
         let format = crate::downloads::format();
-        let found = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None, &|| false).await?;
+        let allow_addon = crate::downloads::allow_addons() && self.source_on(MusicSource::Addons);
+        let mut found = self.resolve(&t.id, true, Some(t), allow_addon, false, &[], &mut None, &|| false).await?;
+        // Segmented addon streams (e.g., DASH Atmos) can't be saved as a single file;
+        // fall back cleanly to YouTube Music instead of failing the download.
+        if allow_addon && matches!(&found, Found::Url(Source::HiRes, s) if s.starts.is_some()) {
+            log::info!("download {}: addon stream is segmented, falling back to YouTube", t.id);
+            found = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None, &|| false).await?;
+        }
         // `best` never reads the kept copy, so this is always the network's own stream.
         let (source, s) = match found {
             Found::Url(source, s) => (source, s),
             Found::Saved(_) => unreachable!("a download never takes the kept copy"),
         };
         log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
-        // Downloads stay on the file stream: they're saved as the .m4a it is, or
-        // converted to an .mp3.
+        // Downloads stay on the file stream: they're saved as the .flac/.m4a it is, or
+        // converted to an .mp3 (YouTube downloads only — keep addon lossless untouched).
         anyhow::ensure!(s.starts.is_none(), "downloads need the file stream");
         // Saved as a tagged .m4a or .mp3, which a feed's MP3 isn't.
         anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "episodes of podcasts added by RSS can't be downloaded");
@@ -4552,7 +4574,7 @@ impl Backend {
             anyhow::bail!("{e}");
         }
         let mut audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("the download stopped early"))?;
-        if format == crate::downloads::FileFormat::Mp3 {
+        if format == crate::downloads::FileFormat::Mp3 && !matches!(source, Source::HiRes) {
             // Encoding takes a core for a second or two a song: an album's worth at once
             // would take them all, playback's too.
             static ENCODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -5100,7 +5122,28 @@ impl Backend {
     /// quiet wait can't hold the whole page hostage. The rows are remembered by
     /// their keys so a play opens the exact copy.
     async fn search_addon_rows(&self, query: &str) -> (Vec<Track>, usize, usize) {
-        const ADDON_SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(16);
+        const FIRST_TRY_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+        const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+        const CACHE_MAX: usize = 32;
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let q_norm = norm(query);
+        // Serve fresh complete results from memory (0 ms) when every row key is still remembered.
+        if !q_norm.is_empty() {
+            let cached = {
+                let cache = self.addon_search_cache.lock().unwrap();
+                cache.get(&q_norm).filter(|(at, _, _)| at.elapsed() < CACHE_TTL).cloned()
+            };
+            if let Some((_, tracks, total)) = cached {
+                let all_present = {
+                    let remembered = self.addon_rows.lock().unwrap();
+                    tracks.iter().all(|t| remembered.contains_key(&t.id))
+                };
+                if all_present {
+                    return (tracks, 0, total);
+                }
+            }
+        }
         let http = self.http();
         let all_sources = self.hires.read().unwrap().clone();
         // Skip duplicate addon links configured more than once so we don't double-query them.
@@ -5114,15 +5157,23 @@ impl Backend {
         let searches: Vec<_> = sources.iter().map(|client| {
             let (client, http, query) = (client.clone(), http.clone(), query.to_owned());
             tokio::spawn(async move {
-                // Retry once after a short beat so transient addon timeouts/503s don't yield empty pages.
-                for attempt in 0..2 {
-                    match tokio::time::timeout(ADDON_SEARCH_WAIT, client.search_rows(&http, &query)).await {
+                // Fast first attempt (8 s) + one retry (10 s) on transient faults only;
+                // skip retrying permanent auth/401/403/404 errors so results return fast.
+                for (attempt, budget) in [FIRST_TRY_WAIT, RETRY_WAIT].into_iter().enumerate() {
+                    match tokio::time::timeout(budget, client.search_rows(&http, &query)).await {
                         Ok(Ok(rows)) => return Some(rows.into_iter().map(|row| (client.clone(), row)).collect::<Vec<_>>()),
-                        Ok(Err(e)) => log::info!("hi-res {}: search attempt {} failed: {e:#}", client.host(), attempt + 1),
+                        Ok(Err(e)) => {
+                            let msg = format!("{e:#}");
+                            log::info!("hi-res {}: search attempt {} failed: {msg}", client.host(), attempt + 1);
+                            let permanent = msg.contains("401") || msg.contains("403") || msg.contains("404") || msg.contains("sign in");
+                            if permanent {
+                                break;
+                            }
+                        }
                         Err(_) => log::info!("hi-res {}: search attempt {} was too slow to wait for", client.host(), attempt + 1),
                     }
                     if attempt == 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     }
                 }
                 None
@@ -5137,7 +5188,6 @@ impl Backend {
                 _ => failed += 1,
             }
         }
-        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
         let strip_feat = |s: &str| -> String {
             let mut out = s.to_owned();
             for marker in [" (feat.", " (ft.", " [feat.", " [ft.", " (with "] {
@@ -5187,14 +5237,15 @@ impl Backend {
             remembered.insert(row.key, (client, row.candidate));
             out.push(row.track);
         }
+        drop(remembered);
         // Rank main studio songs above mixes/remixes/edits/podcasts unless explicitly searched for.
-        let q_norm = norm(query);
         let q_words: Vec<&str> = q_norm.split_whitespace().collect();
         const VARIANTS: &[&str] = &[
             "remix", "mix", "mashup", "slowed", "reverb", "sped up", "speed up",
             "nightcore", "karaoke", "instrumental", "cover", "live", "concert",
             "podcast", "interview", "edit", "bootleg", "flip", "8d",
         ];
+        let want_x = q_words.contains(&"x");
         let score = |t: &Track| -> i32 {
             let title = norm(&t.title);
             let base = strip_feat(&title);
@@ -5203,7 +5254,9 @@ impl Backend {
             if !q_norm.is_empty() {
                 if title == q_norm || base == q_norm {
                     s += 1000;
-                } else if format!("{artist} {base}") == q_norm || format!("{base} {artist}") == q_norm {
+                } else if (title.len() + artist.len() + 1 == q_norm.len() || base.len() + artist.len() + 1 == q_norm.len())
+                    && (format!("{artist} {base}") == q_norm || format!("{base} {artist}") == q_norm)
+                {
                     s += 850;
                 } else if title.starts_with(&q_norm) || base.starts_with(&q_norm) {
                     s += 500;
@@ -5239,7 +5292,7 @@ impl Backend {
                         s -= 280;
                     }
                 }
-                if title.contains(" x ") && !q_words.contains(&"x") {
+                if !want_x && title.contains(" x ") {
                     s -= 160;
                 }
             }
@@ -5257,6 +5310,13 @@ impl Backend {
         let mut ranked: Vec<(i32, usize, Track)> = out.into_iter().enumerate().map(|(idx, t)| (score(&t), idx, t)).collect();
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let out: Vec<Track> = ranked.into_iter().map(|(_, _, t)| t).collect();
+        if failed == 0 && !q_norm.is_empty() && !out.is_empty() {
+            let mut cache = self.addon_search_cache.lock().unwrap();
+            if cache.len() >= CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(q_norm, (std::time::Instant::now(), out.clone(), total));
+        }
         (out, failed, total)
     }
 
@@ -6629,7 +6689,11 @@ impl Backend {
                 continue;
             }
             match hires::Client::new(line) {
-                Some(client) => clients.push(Arc::new(client)),
+                Some(client) => {
+                    let q = self.hires_qualities.read().unwrap().get(client.link_key()).cloned();
+                    client.set_quality_override(q);
+                    clients.push(Arc::new(client));
+                }
                 None => rejected += 1,
             }
         }
@@ -6644,6 +6708,24 @@ impl Backend {
             log::warn!("hi-res sources: {rejected} entry(s) aren't http(s) links and were skipped");
         }
         *self.hires.write().unwrap() = clients;
+        self.addon_search_cache.lock().unwrap().clear();
+    }
+
+    /// Update per-addon quality overrides and apply them to live addon clients.
+    pub fn set_hires_qualities(&self, qualities: &std::collections::HashMap<String, String>) {
+        let mut normalized = std::collections::HashMap::new();
+        for (raw, q) in qualities {
+            let key = hires::normalize_base(raw);
+            let q = q.trim().to_ascii_lowercase();
+            if !key.is_empty() && !q.is_empty() && q != "auto" {
+                normalized.insert(key, q);
+            }
+        }
+        for client in self.hires.read().unwrap().iter() {
+            client.set_quality_override(normalized.get(client.link_key()).cloned());
+        }
+        *self.hires_qualities.write().unwrap() = normalized;
+        self.addon_search_cache.lock().unwrap().clear();
     }
 
     async fn set_like(&self, video_id: String, like: bool) -> Resp {

@@ -193,7 +193,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-fn sections() -> [(&'static str, SettingsTab); 42] {
+fn sections() -> [(&'static str, SettingsTab); 41] {
     use SettingsTab::*;
     [
         (tr!("settings-playback"), Playback),
@@ -217,7 +217,6 @@ fn sections() -> [(&'static str, SettingsTab); 42] {
         (tr!("settings-account"), Account),
         ("Connect to Phone", PhoneConnect),
         ("Device integration", Devices),
-        (tr!("settings-connections"), Connections),
         (tr!("transfer-import"), Account),
         ("Discord", Discord),
         ("Discord connection", Discord),

@@ -896,10 +896,12 @@ impl App {
                 // Whichever way the sheet takes the press, it's taken: the bar over the
                 // page would otherwise read the same Esc and drop the selection too.
                 if !ctx.text_edit_focused() {
-                    if self.settings_search.trim().is_empty() {
-                        self.settings_open = false;
-                    } else {
+                    if !self.settings_search.trim().is_empty() {
                         self.settings_search.clear();
+                    } else if let Some(parent) = self.settings_tab.parent() {
+                        pages::settings_open(self, parent);
+                    } else {
+                        self.settings_open = false;
                     }
                     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 }

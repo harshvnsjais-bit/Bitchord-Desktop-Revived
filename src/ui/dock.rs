@@ -758,15 +758,13 @@ fn lattice_snap(centers: &[f32], p: f32) -> usize {
 // ------------------------------------------------------------------ the dock
 
 /// One frame of the dock: the logo pill, the history in the top notch, the
-/// foot notch, the dock itself and the transfer card, each floating in the
-/// left gutter.
+/// aligned Settings pill at the bottom left, the dock itself and the transfer
+/// card, each floating symmetrically along the left gutter's center axis.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
-    // The band they float in: clear of the titlebar's row above, the player's
-    // band and the foot notch below — and of the transfer card when it is up.
+    // The band they float in: clear of the titlebar's row above, the Settings pill
+    // (aligned with the bottom player island) below — and of the transfer card when up.
     let transferring = super::transfer::sidebar_visible(app, ctx.input(|i| i.time));
-    let foot = shell::island_band().max(titlebar::notch_height() + 12.0);
-    let bottom = screen.bottom() - foot - if transferring { 80.0 } else { 0.0 };
     let top = f32::from(titlebar::top_margin(16, 32.0)) + titlebar::below_lights(ctx);
     // The history notch hangs from the window's top left: the logo pill sits
     // under it, and where there is none the pair floats beside the pill.
@@ -777,18 +775,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     );
     logo_pill(app, ctx, pill);
     history(app, ctx, notch, pill);
-    foot_notch(app, ctx);
-    dock(app, ctx, top, bottom);
+    let foot_rect = foot_pill(app, ctx);
+    let bottom = (foot_rect.top() - 16.0).min(screen.bottom() - shell::island_band()) - if transferring { 80.0 } else { 0.0 };
+    let dock_top = (pill.bottom() + 18.0).min(bottom);
+    dock(app, ctx, dock_top, bottom);
     if transferring {
-        cards(app, ctx, screen.bottom() - foot);
+        cards(app, ctx, foot_rect.top() - 12.0);
     }
 }
 
-/// Settings and the update, in the dock's own notch at the window's bottom
-/// left — the history's notch at the top left, mirrored: it hangs from the
-/// bottom edge, its buttons pointing up, Settings by the corner and the
-/// update's badge beside it when a release is out or downloaded.
-fn foot_notch(app: &mut App, ctx: &egui::Context) {
+/// Settings and the update badge, floating in a symmetrical Liquid Glass pill at
+/// the bottom left aligned with the upper BitChord logo pill and middle dock
+/// (`left = (rail_w - PILL_W) / 2`, `bottom = screen.bottom() - BAR_FOOT`).
+/// Mirrors the `56 × 56` top logo pill and shares the exact height & baseline of
+/// the floating player bar island beside it.
+fn foot_pill(app: &mut App, ctx: &egui::Context) -> Rect {
     let screen = ctx.content_rect();
     let update = app.updater.as_ref().map(|u| u.state());
     let (version, available) = match &update {
@@ -797,39 +798,47 @@ fn foot_notch(app: &mut App, ctx: &egui::Context) {
         }
         _ => (None, false),
     };
-    let items = titlebar::NOTCH_BUTTON.x + if version.is_some() { titlebar::NOTCH_GAP + titlebar::NOTCH_BUTTON.x } else { 0.0 };
-    let w = titlebar::NOTCH_PAD_EDGE + items + titlebar::NOTCH_PAD_IN;
-    // On whole pixels: its straight edges stay sharp, and meet the curve without a seam.
-    let px = 1.0 / ctx.pixels_per_point();
-    let snap = |x: f32| (x / px).round() * px;
-    let body = Rect::from_min_max(pos2(screen.left(), snap(screen.bottom() - titlebar::notch_height())), pos2(snap(screen.left() + w), screen.bottom()));
+    let h = if version.is_some() { PILL_W + 42.0 } else { PILL_W };
+    let left = (shell::rail_w() - PILL_W) / 2.0;
+    let body = Rect::from_min_size(pos2(left, screen.bottom() - shell::BAR_FOOT - h), vec2(PILL_W, h));
+    let alpha = app.look().app.sidebar_alpha.max(0.3);
     egui::Area::new(egui::Id::unique("dock-foot"))
         .order(egui::Order::Middle)
         .fixed_pos(body.min)
         .show(ctx, |ui| {
             ui.set_clip_rect(screen);
-            titlebar::paint_foot_notch(ui.painter(), body, titlebar::notch_fill());
-            // The buttons hang from the top notch's own 3 pt pad, mirrored to the foot.
-            let y = screen.bottom() - 3.0 - titlebar::NOTCH_BUTTON.y;
-            let mut strip = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_size(
-                        pos2(body.left() + titlebar::NOTCH_PAD_EDGE, y),
-                        vec2(items, titlebar::NOTCH_BUTTON.y),
-                    ))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            // Exactly `items` wide: the caller spaces its buttons itself.
-            strip.spacing_mut().item_spacing.x = 0.0;
+            let m = glass::Material::panel(app.accent_color(), alpha, PILL_W / 2.0);
+            glass::paint(ui, body, &m);
+            let settings_center = pos2(body.center().x, body.bottom() - PILL_W / 2.0);
             let open = app.settings_open || matches!(app.page, Page::Settings);
-            if titlebar::notch_button(&mut strip, icon::SETTINGS, glyphs::LUCIDE_GLYPH, tr!("settings-title"), open).clicked() {
+            let srect = Rect::from_center_size(settings_center, Vec2::splat(ITEM_PILL));
+            let sresp = ui.interact(srect, egui::Id::unique("dock-foot-settings"), Sense::click());
+            let sresp = named(sresp, tr!("settings-title")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("settings-title"));
+            let sh = theme::anim_bool(ui.ctx(), sresp.id.with("h"), sresp.hovered(), 0.14);
+            let accent = app.accent_color();
+            if open {
+                ui.painter().circle_filled(settings_center, ITEM_PILL / 2.0, theme::with_alpha(accent, 0.28));
+                ui.painter().circle_stroke(settings_center, ITEM_PILL / 2.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.45)));
+            } else if sh > 0.0 {
+                ui.painter().circle_filled(settings_center, ITEM_PILL / 2.0, theme::glass(0.10 * sh));
+            }
+            let icon_color = if open { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), sh) };
+            glyphs::draw(ui, settings_center, glyphs::LUCIDE_GLYPH, glyphs::SETTINGS, icon_color);
+            if sresp.clicked() {
                 open_page(app, Page::Settings);
             }
             if let Some(v) = version {
+                let ucenter = pos2(body.center().x, body.top() + 26.0);
+                let urect = Rect::from_center_size(ucenter, Vec2::splat(38.0));
                 let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
-                let resp = titlebar::notch_button(&mut strip, icon::SPARKLES, glyphs::LUCIDE_GLYPH, title, available);
-                let resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
-                if resp.clicked() {
+                let uresp = ui.interact(urect, egui::Id::unique("dock-foot-update"), Sense::click());
+                let uresp = named(uresp, title)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
+                let uh = theme::anim_bool(ui.ctx(), uresp.id.with("h"), uresp.hovered(), 0.14);
+                ui.painter().circle_filled(ucenter, 18.0, theme::with_alpha(accent, 0.22 + 0.12 * uh));
+                glyphs::draw(ui, ucenter, glyphs::LUCIDE_GLYPH, glyphs::SPARKLES, theme::text());
+                if uresp.clicked() {
                     if available {
                         app.notes_dialog = Some(super::notes::NotesDialog { version: v, ready: true });
                     } else {
@@ -838,6 +847,7 @@ fn foot_notch(app: &mut App, ctx: &egui::Context) {
                 }
             }
         });
+    body
 }
 
 /// The fork's logomark, in a pill of the dock's own width at the band's top —
@@ -957,10 +967,13 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let look = NavLook::of(app);
     let items = items(app);
 
-    // The always-visible ordinals: Search, Home and the item the page is.
+    // Always-visible ordinals: Search, Home and the active page — hovering unfolds
+    // the remaining destinations and pinned covers strictly downward on a spring.
     let selected: Option<usize> = items.iter().filter(|it| !it.is_gap()).position(|it| it.selected());
     let mut always: Vec<usize> = vec![0, 1];
-    if let Some(s) = selected {
+    if let Some(s) = selected
+        && !always.contains(&s)
+    {
         always.push(s);
     }
     // An item's ordinal among the clickable ones (gaps don't count).
@@ -996,9 +1009,10 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let walk = |fold: f32, scroll: f32| -> (Rect, Vec<(Rect, usize, f32)>, f32) {
         let content: f32 = items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, ordinal(i))).sum::<f32>() + 2.0 * INSET;
         let h = content.min(band);
-        // Centered cleanly in the 76 pt left gutter with concentric pill corners.
+        // Centered horizontally in the 76 pt left gutter and anchored at its top edge so
+        // hovering expands strictly downward — Search and top icons never shift away from the cursor.
         let left = (shell::rail_w() - PILL_W) / 2.0;
-        let rect = Rect::from_min_size(pos2(left, top + (band - h) / 2.0), vec2(PILL_W, h));
+        let rect = Rect::from_min_size(pos2(left, top), vec2(PILL_W, h));
         let mut rows = Vec::with_capacity(items.len());
         let mut y = rect.top() + INSET;
         let mut covers_top = f32::INFINITY;

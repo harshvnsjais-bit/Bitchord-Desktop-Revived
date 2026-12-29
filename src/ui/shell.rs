@@ -796,10 +796,43 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
     let right = panel.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0);
     let ambient = glass::ambient(ui.ctx());
     let rim_col = if theme::light() { Color32::from_white_alpha(125) } else { Color32::from_white_alpha(44) };
-    // Floating Liquid Glass cluster for Refresh (+ Spinner) and Account so the upper bar
-    // matches the dock, search capsule, and bottom player island.
+    // Floating Liquid Glass cluster for Incognito, Refresh (+ Spinner), and Account so
+    // the upper bar matches the dock, search capsule, and bottom player island.
+    const EYE_OFF_PATH: &str = "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49M14.084 14.158a3 3 0 0 1-4.242-4.242M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143M2 2l20 20";
+    let incog_accent = Color32::from_rgb(168, 128, 255);
+    let draw_incog_btn = |app: &mut App, ui: &mut Ui, center: Pos2| {
+        let ir = Rect::from_center_size(center, Vec2::splat(32.0));
+        let tip = if app.incognito {
+            "Incognito mode ON — plays & searches won't affect history or recommendations"
+        } else {
+            "Turn on Incognito mode (pause history & recommendations)"
+        };
+        let resp = named(ui.interact(ir, ui.scope_id().with("incognito-btn"), Sense::click()), "Incognito mode")
+            .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14);
+        let on = theme::anim_bool(ui.ctx(), resp.id.with("on"), app.incognito, 0.18);
+        if on > 0.01 || h > 0.01 {
+            let fill = theme::lerp_color(theme::glass(0.10 * h), theme::with_alpha(incog_accent, 0.24), on);
+            ui.painter().circle_filled(center, 15.0, fill);
+        }
+        if on > 0.01 {
+            ui.painter().circle_stroke(center, 15.0, egui::Stroke::new(1.0, theme::with_alpha(incog_accent, 0.60 * on)));
+        }
+        let fg = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), h), incog_accent, on);
+        super::vector::lucide(ui, EYE_OFF_PATH, center, 16.0, fg);
+        if resp.clicked() {
+            app.incognito = !app.incognito;
+            app.backend.set_incognito(app.incognito);
+            app.toast(if app.incognito {
+                "Incognito mode on — plays & searches won't affect recommendations"
+            } else {
+                "Incognito mode off"
+            });
+        }
+    };
     if in_notch {
-        let pill_w = if app.loading { 76.0 } else { 44.0 };
+        let pill_w = if app.loading { 112.0 } else { 82.0 };
         let pill_r = Rect::from_min_size(pos2(right - pill_w, panel.top() + 2.0), vec2(pill_w, 40.0));
         egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(pill_r.min).show(ui.ctx(), |ui| {
             let (rect, _) = ui.allocate_exact_size(pill_r.size(), Sense::hover());
@@ -810,20 +843,22 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
                 color: Color32::from_black_alpha(if theme::light() { 20 } else { 54 }),
             }.as_shape(rect, 20.0));
             glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(20.0));
-            ui.painter().rect_stroke(rect, 20.0, egui::Stroke::new(1.0, rim_col), egui::StrokeKind::Inside);
+            let rim = if app.incognito { theme::with_alpha(incog_accent, 0.52) } else { rim_col };
+            ui.painter().rect_stroke(rect, 20.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
             if app.loading {
-                let sr = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(20.0));
+                let sr = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(18.0));
                 let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
                 sui.add(egui::Spinner::new().size(16.0));
             }
-            let r = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(36.0));
+            draw_incog_btn(app, ui, pos2(rect.right() - 58.0, rect.center().y));
+            let r = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(34.0));
             let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
             if refresh_button(&mut rui).clicked() {
                 app.refresh();
             }
         });
     } else {
-        let pill_w = if app.loading { 114.0 } else { 86.0 };
+        let pill_w = if app.loading { 150.0 } else { 122.0 };
         let pill_r = Rect::from_min_size(pos2(right - pill_w, panel.top() + 2.0), vec2(pill_w, 42.0));
         egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(pill_r.min).show(ui.ctx(), |ui| {
             let (rect, _) = ui.allocate_exact_size(pill_r.size(), Sense::hover());
@@ -835,12 +870,14 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             }.as_shape(rect, 21.0));
             glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(21.0));
             ui.painter().rect_filled(rect, 21.0, theme::glass(0.05));
-            ui.painter().rect_stroke(rect, 21.0, egui::Stroke::new(1.0, rim_col), egui::StrokeKind::Inside);
+            let rim = if app.incognito { theme::with_alpha(incog_accent, 0.52) } else { rim_col };
+            ui.painter().rect_stroke(rect, 21.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
             if app.loading {
                 let sr = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(18.0));
                 let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
                 sui.add(egui::Spinner::new().size(16.0));
             }
+            draw_incog_btn(app, ui, pos2(rect.right() - 98.0, rect.center().y));
             let rr = Rect::from_center_size(pos2(rect.right() - 62.0, rect.center().y), Vec2::splat(34.0));
             let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
             if refresh_button(&mut rui).clicked() {

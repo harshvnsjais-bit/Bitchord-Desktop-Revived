@@ -1466,7 +1466,7 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let accent = app.accent_color();
     let Some(r) = &app.addon_search else { return };
     let (failed, total) = (r.failed, r.total);
-    let tracks: Vec<Track> = r.tracks.iter().filter(|t| rows.shows(t)).cloned().collect();
+    let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
     if tracks.is_empty() {
         ui.add_space(24.0);
         let w = ui.available_width().min(520.0);
@@ -1524,7 +1524,7 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
-                    acts.push(Action::PlayFound(tracks.clone()));
+                    acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
                 }
             });
         });
@@ -1532,8 +1532,8 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.label(RichText::new("Results come strictly from your enabled addons and stream straight in lossless.").font(theme::regular(12.5)).color(theme::text_dim()));
         ui.add_space(10.0);
         let g = arrive::group(ui, "search-addons");
-        let dur_w = widgets::list_dur_w(tracks.iter());
-        for (i, t) in tracks.iter().enumerate() {
+        let dur_w = widgets::list_dur_w(tracks.iter().copied());
+        for (i, &t) in tracks.iter().enumerate() {
             ui.push_id(i, |ui| {
                 // No drag: the catalog's drop targets (a playlist, Liked Music) have
                 // nothing to act on behind a row key, and the grip would say otherwise.
@@ -1541,7 +1541,7 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 let o = RowOpts { dur_w, ..rows.opts(liked, t, None, true) };
                 let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                 if widgets::row_activated(ui, &resp, false) {
-                    acts.push(Action::Play(tracks.clone(), i));
+                    acts.push(Action::Play(tracks.iter().map(|&tr| tr.clone()).collect(), i));
                 }
             });
         }
@@ -1845,14 +1845,15 @@ fn recent_searches(ui: &mut Ui, app: &mut App) {
     let gap = 12.0;
     let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
     let ambient = glass::ambient(ui.ctx());
-    // The rows are cloned so a removal can be applied after the grid is drawn.
-    let recents = app.recent_searches.clone();
+    // Iterate by index without cloning the entire recent_searches Vec on every frame.
+    let total = app.recent_searches.len();
     let mut remove = None;
-    for (row_i, chunk) in recents.chunks(cols).enumerate() {
+    for row_start in (0..total).step_by(cols) {
+        let row_end = (row_start + cols).min(total);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for (col_i, r) in chunk.iter().enumerate() {
-                let i = row_i * cols + col_i;
+            for i in row_start..row_end {
+                let r = &app.recent_searches[i];
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 72.0), Sense::click());
                 let resp = named(resp, &r.title).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let over = widgets::pointer_on(&resp);
@@ -3127,7 +3128,8 @@ pub(super) enum SettingsTab {
     Account,
     PhoneConnect,
     Devices,
-    Connections,
+    ListenTogether,
+    Transfer,
     Discord,
     General,
     Downloads,
@@ -3155,7 +3157,7 @@ mod tab_icons {
 
 impl SettingsTab {
     /// In the order they're listed.
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 16] = [
         Self::Playback,
         Self::Sources,
         Self::Lyrics,
@@ -3164,7 +3166,8 @@ impl SettingsTab {
         Self::Account,
         Self::PhoneConnect,
         Self::Devices,
-        Self::Connections,
+        Self::ListenTogether,
+        Self::Transfer,
         Self::Discord,
         Self::General,
         Self::Downloads,
@@ -3173,6 +3176,15 @@ impl SettingsTab {
         Self::About,
     ];
 
+    /// The parent tab when this tab is a sub-page nested inside another section (so the
+    /// header breadcrumb and back arrow navigate back cleanly without closing Settings).
+    pub(super) fn parent(self) -> Option<Self> {
+        match self {
+            Self::PhoneConnect | Self::Devices | Self::ListenTogether | Self::Transfer => Some(Self::Account),
+            _ => None,
+        }
+    }
+
     /// The categories under their group's heading.
     /// `PhoneConnect` and `Devices` stay inside the Settings modal as sub-pages opened from `Account`.
     fn groups() -> [(&'static str, &'static [Self]); 4] {
@@ -3180,7 +3192,7 @@ impl SettingsTab {
         [
             (tr!("settings-group-listening"), &[Playback, Sources, Lyrics]),
             (tr!("settings-group-look"), &[Appearance, Mini]),
-            (tr!("settings-group-accounts"), &[Account, Connections, Discord]),
+            (tr!("settings-group-accounts"), &[Account, Discord]),
             (tr!("settings-group-app"), &[General, Downloads, Shortcuts, Advanced, About]),
         ]
     }
@@ -3195,7 +3207,8 @@ impl SettingsTab {
             Self::Account => tr!("settings-account"),
             Self::PhoneConnect => "Connect to Phone",
             Self::Devices => "Device integration",
-            Self::Connections => tr!("settings-connections"),
+            Self::ListenTogether => tr!("nav-listen-together"),
+            Self::Transfer => tr!("transfer-title"),
             // A name, as its own section has it.
             Self::Discord => "Discord",
             Self::General => tr!("settings-general"),
@@ -3217,7 +3230,8 @@ impl SettingsTab {
             Self::Account => Glyph(icon::CIRCLE_USER),
             Self::PhoneConnect => Path(tab_icons::SMARTPHONE),
             Self::Devices => Glyph(icon::LINK),
-            Self::Connections => Glyph(icon::LINK),
+            Self::ListenTogether => Glyph(icon::USERS),
+            Self::Transfer => Glyph(icon::UPLOAD),
             Self::Discord => Path(tab_icons::GAMEPAD),
             Self::General => Glyph(icon::SETTINGS),
             Self::Downloads => Glyph(icon::DOWNLOAD),
@@ -3256,10 +3270,10 @@ fn settings_words(query: &str) -> Vec<String> {
     super::sorts::fold(query).split_whitespace().map(str::to_owned).collect()
 }
 
-/// Every word is in the text or section name, ignoring case and accents.
-fn words_match(words: &[String], section: &str, text: &str) -> bool {
-    let (section, text) = (super::sorts::fold(section), super::sorts::fold(text));
-    words.iter().all(|w| section.contains(w.as_str()) || text.contains(w.as_str()))
+/// Every word is in the already-folded section name or text, ignoring case and accents.
+fn words_match(words: &[String], folded_section: &str, text: &str) -> bool {
+    let text = super::sorts::fold(text);
+    words.iter().all(|w| folded_section.contains(w.as_str()) || text.contains(w.as_str()))
 }
 
 pub(super) fn filtering() -> bool {
@@ -3388,19 +3402,41 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
 fn settings_header(app: &mut App, ui: &mut Ui, rect: Rect, narrow: bool) {
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(if narrow { 10.0 } else { 24.0 }, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let page = if filtering() { tr!("settings-search-results") } else { app.settings_tab.label() };
+    let parent = if filtering() { None } else { app.settings_tab.parent() };
+    let mut back_to = None;
     if !narrow {
         row.label(RichText::new(tr!("settings-title")).font(theme::regular(14.5)).color(theme::text_dim()));
         widgets::icon_at(&row, pos2(row.cursor().left() + 11.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, theme::text_faint());
         row.add_space(22.0);
+        if let Some(p) = parent {
+            let pr = row
+                .add(egui::Label::new(RichText::new(p.label()).font(theme::regular(14.5)).color(theme::text_dim())).sense(Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if pr.hovered() {
+                row.painter().hline(pr.rect.x_range(), pr.rect.bottom(), egui::Stroke::new(1.0, theme::text_dim()));
+            }
+            if pr.clicked() {
+                back_to = Some(p);
+            }
+            widgets::icon_at(&row, pos2(row.cursor().left() + 11.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, theme::text_faint());
+            row.add_space(22.0);
+        }
         row.label(RichText::new(page).font(theme::semibold(14.5)).color(theme::text()));
     } else if app.settings_page && !filtering() {
         if widgets::icon_button(&mut row, icon::CHEVRON_LEFT, 18.0, tr!("nav-back"), false).clicked() {
-            app.settings_page = false;
+            if let Some(p) = parent {
+                back_to = Some(p);
+            } else {
+                app.settings_page = false;
+            }
         }
         row.label(RichText::new(page).font(theme::bold(17.0)).color(theme::text()));
     } else {
         row.add_space(6.0);
         row.label(RichText::new(tr!("settings-title")).font(theme::bold(19.0)).color(theme::text()));
+    }
+    if let Some(p) = back_to {
+        settings_open(app, p);
     }
     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if widgets::icon_button(ui, icon::X, 16.0, tr!("ui-close"), false).clicked() {
@@ -3556,7 +3592,6 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Mini => settings_mini(app, ui),
         SettingsTab::Account => {
             settings_account(app, ui);
-            settings_connections(app, ui);
             // Spotify, with the accounts it signs into: its transfer card and its
             // account row belong with the Google account above them.
             if filter_show(ui, "Import Spotify transfer Liked Songs playlists account") {
@@ -3567,9 +3602,13 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::PhoneConnect => {},
         SettingsTab::Devices if !filtering() => super::connect::devices_settings(app, ui),
         SettingsTab::Devices => {},
-        // A Settings search already sees these controls under Account.
-        SettingsTab::Connections if !filtering() => settings_connections(app, ui),
-        SettingsTab::Connections => {},
+        SettingsTab::ListenTogether if !filtering() => super::jam::settings_body(app, ui),
+        SettingsTab::ListenTogether => {},
+        SettingsTab::Transfer if !filtering() => {
+            let now = ui.input(|i| i.time);
+            super::transfer::page(app, ui, now);
+        }
+        SettingsTab::Transfer => {},
         SettingsTab::Discord => super::presence::settings(app, ui),
         SettingsTab::General => {
             settings_language(app, ui);
@@ -3610,8 +3649,7 @@ fn settings_nav(app: &mut App, ui: &mut Ui, chevrons: bool) {
                 let selected = !chevrons
                     && !filtering()
                     && (tab == app.settings_tab
-                        || (tab == SettingsTab::Account
-                            && matches!(app.settings_tab, SettingsTab::PhoneConnect | SettingsTab::Devices)));
+                        || (tab == SettingsTab::Account && app.settings_tab.parent() == Some(SettingsTab::Account)));
                 if settings_nav_row(ui, tab, selected, chevrons, accent).clicked() {
                     pick = Some(tab);
                 }
@@ -3759,10 +3797,9 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
             }
         }
         divider(ui);
-        // Listen together, under the account it borrows its name from: the page holds
-        // both room kinds, the relay jam and the web app's Listen Together.
+        // Listen together stays right inside the Liquid Glass Settings modal under Account.
         if open_row(ui, tr!("nav-listen-together"), &format!("Play the same music at the same moment, on up to {} devices.", crate::jam::DEFAULT_MEMBERS)) {
-            app.go(Page::Jam);
+            settings_open(app, SettingsTab::ListenTogether);
         }
         divider(ui);
         let phone_desc = match app.connect.active_remote_name() {
@@ -4517,50 +4554,99 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
     // ↑/↓ through the list: the song asks the addons in this order, so an addon moved
     // up is asked first (the same priority the sources list above orders by).
     let mut swap = None;
-    let row_w = ui.available_width();
     for i in 0..app.hires_sources.len() {
         let link = app.hires_sources[i].trim().to_owned();
         // One addon: switch, field, Test and × are one unit in a search.
         if !filter_show(ui, &format!("Bitchord addon {link} test")) {
             continue;
         }
-        ui.allocate_ui_with_layout(vec2(row_w, 42.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let mut on = app.hires_enabled.get(i).copied().unwrap_or(true);
-            if toggle(ui, &mut on, "Addon on").changed() {
-                if let Some(slot) = app.hires_enabled.get_mut(i) {
-                    *slot = on;
-                }
-                app.backend.set_hires_source(&live_sources(app));
-            }
-            ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::icon_button(ui, icon::X, 14.0, "Remove source", false).clicked() {
-                    remove = Some(i);
-                }
-                // Priority: up and down through the addon list.
-                if widgets::icon_button(ui, icon::CHEVRON_DOWN, 11.0, "Move this addon down", false).clicked()
-                    && i + 1 < app.hires_sources.len()
-                {
-                    swap = Some((i, i + 1));
-                }
-                if widgets::icon_button(ui, icon::CHEVRON_UP, 11.0, "Move this addon up", false).clicked()
-                    && i > 0
-                {
-                    swap = Some((i - 1, i));
-                }
-                hires_test_button(app, ui, &link);
-                let field_w = ui.available_width().max(0.0);
-                ui.allocate_ui_with_layout(vec2(field_w, 42.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_width(field_w);
-                    ui.set_max_width(field_w);
-                    if super::text_field(ui, "", &mut app.hires_sources[i], false, "https://your-addon.example").changed() {
-                        edited = true;
+        // One addon inside its own rounded Liquid Glass card.
+        let card_m = glass::Material::panel(app.accent_color(), 0.08, 14.0);
+        glass::framed(ui, egui::Margin::symmetric(12, 10), &card_m, |ui| {
+            let inner_w = ui.available_width();
+            ui.allocate_ui_with_layout(vec2(inner_w, 38.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let mut on = app.hires_enabled.get(i).copied().unwrap_or(true);
+                if toggle(ui, &mut on, "Addon on").changed() {
+                    if let Some(slot) = app.hires_enabled.get_mut(i) {
+                        *slot = on;
                     }
+                    app.backend.set_hires_source(&live_sources(app));
+                }
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button(ui, icon::X, 14.0, "Remove source", false).clicked() {
+                        remove = Some(i);
+                    }
+                    // Priority: up and down through the addon list.
+                    if widgets::icon_button(ui, icon::CHEVRON_DOWN, 11.0, "Move this addon down", false).clicked()
+                        && i + 1 < app.hires_sources.len()
+                    {
+                        swap = Some((i, i + 1));
+                    }
+                    if widgets::icon_button(ui, icon::CHEVRON_UP, 11.0, "Move this addon up", false).clicked()
+                        && i > 0
+                    {
+                        swap = Some((i - 1, i));
+                    }
+                    hires_test_button(app, ui, &link);
+                    let field_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(vec2(field_w, 38.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(field_w);
+                        ui.set_max_width(field_w);
+                        if super::text_field(ui, "", &mut app.hires_sources[i], false, "https://your-addon.example").changed() {
+                            edited = true;
+                        }
+                    });
                 });
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let test_w = (inner_w - 280.0).max(100.0);
+                ui.allocate_ui_with_layout(vec2(test_w, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    hires_test_line(app, ui, &link);
+                });
+                if !link.is_empty() {
+                    const QUALITIES: [(&str, &str); 5] = [
+                        ("auto", "Auto (best)"),
+                        ("hi_res_lossless", "Hi-Res"),
+                        ("lossless", "Lossless"),
+                        ("high", "High"),
+                        ("low", "Low"),
+                    ];
+                    let key = crate::hires::normalize_base(&link);
+                    let current_q = app.hires_qualities.get(&key).or_else(|| app.hires_qualities.get(&link)).map(String::as_str).unwrap_or("auto");
+                    let current_label = QUALITIES.iter().find(|(k, _)| *k == current_q).map(|(_, l)| *l).unwrap_or("Auto (best)");
+                    let mut picked_q = None;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = glass_pill_dropdown(ui, app.accent_color(), current_label, 148.0, "Addon playback quality");
+                        glass::popup(egui::Popup::menu(&btn), |ui| {
+                            ui.set_width(156.0);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            ui.add_space(4.0);
+                            for (k, label) in QUALITIES {
+                                if option_row(ui, label, k == current_q).clicked() {
+                                    picked_q = Some(k);
+                                    ui.close();
+                                }
+                            }
+                            ui.add_space(4.0);
+                        });
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Quality").font(theme::semibold(12.5)).color(theme::text_dim()));
+                    });
+                    if let Some(q) = picked_q {
+                        if q == "auto" {
+                            app.hires_qualities.remove(&key);
+                            app.hires_qualities.remove(&link);
+                        } else {
+                            app.hires_qualities.insert(key, q.to_owned());
+                        }
+                        app.backend.set_hires_qualities(&app.hires_qualities);
+                    }
+                }
+            });
         });
-        hires_test_line(app, ui, &link);
-        ui.add_space(6.0);
+        ui.add_space(10.0);
     }
     if let Some((a, b)) = swap {
         // The tests' verdicts are keyed by the links themselves, so they follow their
@@ -4577,6 +4663,8 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
             app.hires_enabled.remove(i);
         }
         app.hires_tests.remove(gone.trim());
+        app.hires_qualities.remove(&crate::hires::normalize_base(&gone));
+        app.hires_qualities.remove(gone.trim());
         edited = true;
     }
     if edited {
@@ -4818,7 +4906,6 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
     });
     settings_provider_add(app, ui);
     settings_sources_lists(app, ui);
-    settings_streaming_services(ui);
 }
 
 /// One source's row: what it is and what turning it off means.
@@ -4941,53 +5028,21 @@ fn provider_verdicts(app: &mut App, ui: &mut Ui, typed: &str, state: &Option<Opt
 /// switch; removing is the ×. New ones come from the one button above.
 fn settings_sources_lists(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "Bitchord addons", None, Some("Addon servers that serve hi-res copies of songs. A switched-off addon keeps its place in the list, but no song is looked up on it."), |ui| {
+        let mut allow_dl = crate::downloads::allow_addons();
+        setting_row(
+            ui,
+            "Allow downloads from addons",
+            Some("Save lossless copies from your enabled addons when downloading songs, falling back to YouTube Music."),
+            |ui| {
+                if toggle(ui, &mut allow_dl, "Allow downloads from addons").changed() {
+                    crate::downloads::set_allow_addons(allow_dl);
+                }
+            },
+        );
+        divider(ui);
+        ui.add_space(6.0);
         bitchord_addons_editor(app, ui);
     });
-}
-
-/// Settings › Music sources › Streaming services: the other services a later release
-/// could play from, as Sonora's own settings list them. One row per service, its mark
-/// beside its name and a coming-soon at the right — Sonora's empty-card look carried
-/// on this app's section rows, since nothing signs in here yet and a card of its own
-/// would only say that louder. When one of them lands, its row takes the settings a
-/// source has and loses the coming-soon.
-fn settings_streaming_services(ui: &mut Ui) {
-    settings_section(ui, tr!("settings-streaming-services"), None, Some(tr!("settings-streaming-desc")), |ui| {
-        for (i, service) in super::marks::SERVICES.iter().enumerate() {
-            if i > 0 {
-                divider(ui);
-            }
-            streaming_row(ui, service);
-        }
-    });
-}
-
-/// One service's row: the mark, the name, and the coming-soon at the right. The mark
-/// rests faint the way Sonora keeps a service nothing signs in to, and both it and the
-/// name lift under the pointer — the mark toward the service's brand colour, over the
-/// 160 ms Sonora's own cards take. Nothing is clickable: there is no sign-in behind it
-/// until the service lands.
-fn streaming_row(ui: &mut Ui, service: &super::marks::Service) {
-    let soon = tr!("settings-streaming-coming-soon");
-    if !filter_show(ui, &format!("{} {soon}", service.name)) {
-        return;
-    }
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
-    let hover = theme::anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.16);
-    // what a screen reader makes of the row: the service, and that it is coming
-    let said = format!("{}, {soon}", service.name);
-    let _ = resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said));
-    let text = theme::lerp_color(theme::text_dim(), theme::text(), hover);
-    // Tidal's mark has no colour of its own, so it takes the foreground
-    let rest = theme::with_alpha(theme::text_dim(), 0.45);
-    let brand = service.brand.unwrap_or_else(theme::text);
-    // the mark rides the row's centre, the half of its side above it
-    super::marks::mark_at(ui, pos2(rect.left(), rect.center().y - 12.0), 24.0, service, theme::lerp_color(rest, brand, hover));
-    let name = widgets::galley(ui, service.name, theme::semibold(14.5), text, (w - 36.0 - 120.0).max(60.0));
-    ui.painter().galley(pos2(rect.left() + 36.0, rect.center().y - name.size().y / 2.0), name, text);
-    let soon_g = widgets::galley(ui, soon, theme::regular(12.5), text, 90.0);
-    ui.painter().galley(pos2(rect.right() - soon_g.size().x - 4.0, rect.center().y - soon_g.size().y / 2.0), soon_g, text);
 }
 
 /// The verdict line under a Test: green when the probe reached a working server, red
@@ -4999,59 +5054,209 @@ fn test_line(ui: &mut Ui, state: &Option<Option<(bool, String)>>) {
     ui.label(RichText::new(label).font(theme::regular(12.5)).color(color));
 }
 
-/// Settings › General › Updates: the channel to take them from, and a check on demand.
-/// A nightly build of the newest changes is published every night there are some; it can
-/// break at any time. Stable follows the finished releases only.
+/// Settings › About › Updates: redesigned directly for this fork's GitHub releases,
+/// with no Stable/Nightly channel switcher and an always-enabled live check button.
 fn settings_updates(app: &mut App, ui: &mut Ui) {
-    use crate::update::State;
-    let mut channel = None;
-    settings_section(ui, tr!("settings-updates"), None, None, |ui| {
-        // A Flatpak gets whichever version Flatpak gives it: there's no channel to pick.
-        if !crate::update::flatpak() {
-            let desc = "Stable: finished releases, ready for everyday listening.\nNightly: experimental. It can break at any time.";
-            setting_row(ui, tr!("settings-update-channel"), Some(desc), |ui| {
-                let btn = dropdown_button(ui, if app.update_nightly { tr!("settings-nightly") } else { tr!("settings-stable") }, 140.0, tr!("settings-update-channel"));
-                glass::popup(egui::Popup::menu(&btn), |ui| {
-                    ui.set_width(140.0);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    ui.add_space(4.0);
-                    for (label, nightly) in [("Stable", false), ("Nightly", true)] {
-                        if option_row(ui, label, nightly == app.update_nightly).clicked() {
-                            channel = Some(nightly);
-                            ui.close();
-                        }
-                    }
-                    ui.add_space(4.0);
-                });
-            });
-            divider(ui);
+    use crate::update::{self, MissingAsset, State};
+    if app.updater.is_none() {
+        let c = ui.ctx().clone();
+        app.updater = Some(update::Updater::new(app.backend.data_dir(), false, move || c.request_repaint()));
+    }
+    let current = update::current_version();
+    let current_badge = if current.starts_with('v') { current.clone() } else { format!("v{current}") };
+    let state = app.updater.as_ref().map(|u| u.state()).unwrap_or(State::Idle);
+    let accent = app.accent_color();
+    let self_update = update::installed() || update::portable_dir().is_some();
+    let is_dev = !self_update && !update::packaged();
+
+    settings_section(ui, tr!("settings-updates"), Some(&current_badge), None, |ui| {
+        if !filter_show(ui, "updates check for updates version releases github fork download latest") {
+            return;
         }
-        let status = match app.updater.as_ref().map(|u| u.state()) {
-            Some(State::Checking) => tr!("settings-checking-for-updates").to_owned(),
-            Some(State::Downloading { percent, .. }) => format!("Downloading… {percent}%"),
-            Some(State::Ready { version, .. }) => format!("{version} is downloaded. Select Restart to update to install it"),
-            Some(State::Available { version, missing: Some(crate::update::MissingAsset::AppImage), .. }) => format!("{version} is out. No AppImage is available for your system."),
-            Some(State::Available { version, missing: Some(crate::update::MissingAsset::Rpm), .. }) => format!("{version} is out. No RPM package is available for your system."),
-            Some(State::Available { version, .. }) => format!("{version} is out"),
-            Some(State::Failed(e)) => format!("The check failed: {e}"),
-            _ => format!("You're on {}. Checks run at launch and every six hours.", crate::update::current_version()),
+        let w = ui.available_width();
+        let light = theme::light();
+        let link_color = if light { Color32::from_rgb(0, 102, 204) } else { Color32::from_rgb(62, 166, 255) };
+
+        let (badge_glyph, badge_tint, status_label, status_color, detail) = match &state {
+            State::Checking => (
+                icon::SPARKLES,
+                accent,
+                "Checking…".to_owned(),
+                accent,
+                format!("Checking {} for new releases…", update::REPO_SLUG),
+            ),
+            State::UpToDate => (
+                icon::CHECK,
+                theme::GREEN,
+                "Up to date".to_owned(),
+                theme::GREEN,
+                format!("You're on the latest release ({current_badge}) published on your fork."),
+            ),
+            State::Downloading { version, percent } => (
+                icon::DOWNLOAD,
+                accent,
+                format!("{percent}%"),
+                accent,
+                format!("Downloading BitChord v{}… {percent}%", version.trim_start_matches('v')),
+            ),
+            State::Ready { version, .. } => (
+                icon::SPARKLES,
+                theme::GREEN,
+                "Ready".to_owned(),
+                theme::GREEN,
+                format!("BitChord v{} is downloaded and verified. Restart to install it.", version.trim_start_matches('v')),
+            ),
+            State::Available { version, missing, .. } => {
+                let v = version.trim_start_matches('v');
+                let note = match missing {
+                    Some(MissingAsset::AppImage) => "No AppImage is published for this system yet — view the release page.",
+                    Some(MissingAsset::Rpm) => "No RPM package is published for this system yet — view the release page.",
+                    None => update::package_step(),
+                };
+                (icon::DOWNLOAD, accent, format!("v{v} out"), accent, format!("BitChord v{v} is available. {note}"))
+            }
+            State::Failed(e) => (
+                icon::X,
+                theme::RED,
+                "Failed".to_owned(),
+                theme::RED,
+                format!("Couldn't check for updates: {e}"),
+            ),
+            State::Idle => (
+                icon::SPARKLES,
+                theme::text_dim(),
+                "Ready to check".to_owned(),
+                theme::text_dim(),
+                "Check your fork on GitHub anytime for new releases and installers.".to_owned(),
+            ),
         };
-        let mut check = false;
-        setting_row(ui, tr!("settings-check-now"), Some(&status), |ui| {
-            ui.add_enabled_ui(super::updatable(), |ui| {
-                check = pill(ui, "Check for updates", None, false).clicked();
-            });
+
+        // Top hero row: icon badge, app name + current version pill, repo link, and live status pill.
+        ui.add_space(12.0);
+        let busy = matches!(state, State::Checking | State::Downloading { .. });
+        let (hero, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
+        let icon_rect = Rect::from_min_size(pos2(hero.left(), hero.center().y - 21.0), vec2(42.0, 42.0));
+        let icon_fill = theme::with_alpha(badge_tint, if light { 0.14 } else { 0.18 });
+        ui.painter().rect_filled(icon_rect, theme::corner(12.0), icon_fill);
+        ui.painter().rect_stroke(icon_rect, theme::corner(12.0), egui::Stroke::new(1.0, theme::with_alpha(badge_tint, 0.30)), egui::StrokeKind::Inside);
+        if matches!(state, State::Checking) {
+            let spin_rect = Rect::from_center_size(icon_rect.center(), Vec2::splat(18.0));
+            let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(spin_rect));
+            sui.add(egui::Spinner::new().size(16.0).color(accent));
+        } else {
+            widgets::icon_at(ui, icon_rect.center(), badge_glyph, 18.0, badge_tint);
+        }
+
+        // Right-aligned live status chip.
+        let status_g = widgets::galley(ui, &status_label, theme::semibold(12.0), status_color, 150.0);
+        let chip_w = status_g.size().x + 20.0;
+        let chip_h = 26.0;
+        let chip_rect = Rect::from_min_size(pos2(hero.right() - chip_w, hero.center().y - chip_h / 2.0), vec2(chip_w, chip_h));
+        ui.painter().rect_filled(chip_rect, theme::corner(chip_h / 2.0), theme::with_alpha(status_color, if light { 0.12 } else { 0.16 }));
+        ui.painter().rect_stroke(chip_rect, theme::corner(chip_h / 2.0), egui::Stroke::new(1.0, theme::with_alpha(status_color, 0.28)), egui::StrokeKind::Inside);
+        ui.painter().galley(pos2(chip_rect.center().x - status_g.size().x / 2.0, chip_rect.center().y - status_g.size().y / 2.0), status_g, status_color);
+
+        // Title + version pill + clickable repo link.
+        let text_left = icon_rect.right() + 14.0;
+        let title_g = widgets::galley(ui, "BitChord", theme::bold(16.0), theme::text(), (chip_rect.left() - text_left - 80.0).max(60.0));
+        ui.painter().galley(pos2(text_left, hero.top() + 3.0), title_g.clone(), theme::text());
+        let ver_g = widgets::galley(ui, &current_badge, theme::semibold(11.0), theme::text_dim(), 90.0);
+        let ver_rect = Rect::from_min_size(pos2(text_left + title_g.size().x + 8.0, hero.top() + 4.0), vec2(ver_g.size().x + 12.0, 19.0));
+        ui.painter().rect_filled(ver_rect, theme::corner(9.5), theme::glass(if light { 0.07 } else { 0.10 }));
+        ui.painter().rect_stroke(ver_rect, theme::corner(9.5), egui::Stroke::new(1.0, theme::glass(if light { 0.10 } else { 0.14 })), egui::StrokeKind::Inside);
+        ui.painter().galley(pos2(ver_rect.center().x - ver_g.size().x / 2.0, ver_rect.center().y - ver_g.size().y / 2.0), ver_g, theme::text_dim());
+
+        let repo_rect = Rect::from_min_size(pos2(text_left, hero.top() + 25.0), vec2((chip_rect.left() - text_left - 12.0).max(80.0), 18.0));
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(repo_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        rui.hyperlink_to(RichText::new(update::REPO_SLUG).font(theme::regular(12.5)).color(link_color), update::RELEASES);
+
+        ui.add_space(12.0);
+        divider_line(ui);
+        ui.add_space(10.0);
+
+        // Status detail message + optional download progress bar.
+        let detail_color = if matches!(state, State::Failed(_)) { theme::RED } else { theme::text_dim() };
+        ui.add(egui::Label::new(RichText::new(&detail).font(theme::regular(12.5)).color(detail_color)).wrap());
+        if let State::Downloading { percent, .. } = &state {
+            ui.add_space(8.0);
+            let (bar, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
+            ui.painter().rect_filled(bar, theme::corner(3.0), theme::glass(0.10));
+            let frac = (*percent as f32 / 100.0).clamp(0.0, 1.0);
+            let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
+            if fill.width() > 0.0 {
+                ui.painter().rect_filled(fill, theme::corner(3.0), accent);
+            }
+        }
+
+        ui.add_space(12.0);
+
+        // Action row: always-enabled Check for updates + direct Releases/Download button.
+        let mut do_check = false;
+        let mut do_restart = false;
+        let mut open_url: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            match &state {
+                State::Ready { .. } => {
+                    if pill(ui, tr!("settings-restart-to-update"), Some(icon::SPARKLES), true).clicked() {
+                        do_restart = true;
+                    }
+                    if pill(ui, "Check again", None, false).clicked() {
+                        do_check = true;
+                    }
+                }
+                State::Available { url, missing, .. } => {
+                    let label = if missing.is_some() { "View release" } else { "Download update" };
+                    if pill(ui, label, Some(icon::DOWNLOAD), true).clicked() {
+                        open_url = Some(url.clone());
+                    }
+                    if pill(ui, "Check again", None, false).clicked() {
+                        do_check = true;
+                    }
+                }
+                _ => {
+                    let label = match &state {
+                        State::Checking => "Checking…",
+                        State::Downloading { .. } => "Downloading…",
+                        State::UpToDate => "Check again",
+                        State::Failed(_) => "Retry check",
+                        _ => "Check for updates",
+                    };
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if pill(ui, label, if busy { None } else { Some(icon::SPARKLES) }, true).clicked() {
+                            do_check = true;
+                        }
+                    });
+                }
+            }
+            if pill(ui, "Open releases", Some(icon::LINK), false).clicked() {
+                open_url = Some(update::LATEST_PAGE.to_owned());
+            }
         });
-        if check {
+
+        if is_dev {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Local build — in-place auto-install is off, so downloads open in your browser.")
+                    .font(theme::regular(11.5))
+                    .color(theme::text_faint()),
+            );
+        }
+        ui.add_space(10.0);
+
+        if do_check {
             if let Some(u) = &app.updater {
-                u.set_nightly(app.update_nightly);
+                u.set_nightly(false);
                 u.check();
             }
         }
+        if do_restart {
+            app.restart_to_update(ui.ctx());
+        }
+        if let Some(url) = open_url {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
     });
-    if let Some(nightly) = channel {
-        app.set_update_nightly(nightly);
-    }
 }
 
 /// Settings › General › About: where this app comes from. Most of it — the playback
@@ -5165,6 +5370,10 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
+        setting_row(ui, "Liquid Glass effects", Some("Use frosted Liquid Glass sheen and rims across the mini player pill, card bars, and strip."), |ui| {
+            toggle(ui, &mut app.mini.liquid_glass, "Liquid Glass effects");
+        });
+        divider(ui);
         setting_row(ui, tr!("settings-keep-on-top"), Some(tr!("settings-keep-on-top-desc")), |ui| {
             let mut on = app.mini.pinned;
             if toggle(ui, &mut on, tr!("settings-keep-on-top")).changed() {
@@ -5220,6 +5429,18 @@ fn settings_downloads(ui: &mut Ui) {
                 }
             });
         });
+        divider(ui);
+        let mut allow_dl = crate::downloads::allow_addons();
+        setting_row(
+            ui,
+            "Download from Bitchord addons",
+            Some("When enabled, downloads try your enabled addons first and keep lossless files (.flac/.m4a) untouched, falling back to YouTube Music."),
+            |ui| {
+                if toggle(ui, &mut allow_dl, "Download from Bitchord addons").changed() {
+                    crate::downloads::set_allow_addons(allow_dl);
+                }
+            },
+        );
     });
 }
 
@@ -5974,6 +6195,7 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
 }
 
 /// Settings › Account › Connections: Last.fm scrobbling.
+#[allow(dead_code)]
 fn settings_connections(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-connections"), None, None, |ui| {
         let busy = app.lastfm_busy.load(Ordering::Relaxed);
@@ -6778,16 +7000,39 @@ fn normalization_desc(app: &App) -> String {
     }
 }
 
-/// A dropdown's closed state: the chosen value and a chevron on a glass pill.
+/// A dropdown's closed state: the chosen value and a chevron on a rounded glass pill.
 pub(super) fn dropdown_button(ui: &mut Ui, value: &str, width: f32, name: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
     let resp = widgets::named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-    ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08 + 0.05 * h));
-    widgets::text_at(ui, pos2(rect.left() + 14.0, rect.center().y - 9.0), value, theme::regular(14.0), theme::text(), rect.width() - 44.0);
+    let r = theme::corner(14.0);
+    ui.painter().rect_filled(rect, r, theme::glass(0.08 + 0.06 * h));
+    ui.painter().rect_stroke(rect, r, egui::Stroke::new(1.0, theme::glass(0.10 + 0.08 * h)), egui::StrokeKind::Inside);
+    widgets::text_at(ui, pos2(rect.left() + 14.0, rect.center().y - 9.0), value, theme::regular(13.5), theme::text(), rect.width() - 42.0);
     let glyph = if open { theme::icon::CHEVRON_UP } else { theme::icon::CHEVRON_DOWN };
     widgets::icon_at(ui, pos2(rect.right() - 18.0, rect.center().y), glyph, 15.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
+    resp
+}
+
+/// Full-capsule Liquid Glass dropdown button with frosted material, hairline rim, and hover glow.
+fn glass_pill_dropdown(ui: &mut Ui, accent: Color32, value: &str, width: f32, name: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    let resp = widgets::named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.14);
+    let radius = rect.height() / 2.0;
+    let m = glass::Material::panel(accent, 0.18 + 0.10 * h, radius);
+    glass::paint(ui, rect, &m);
+    let rim = if open {
+        theme::with_alpha(accent, 0.55)
+    } else {
+        theme::lerp_color(theme::glass(0.16), theme::with_alpha(accent, 0.36), h)
+    };
+    ui.painter().rect_stroke(rect, theme::corner(radius), egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+    widgets::text_at(ui, pos2(rect.left() + 16.0, rect.center().y - 9.0), value, theme::semibold(13.0), theme::text(), rect.width() - 44.0);
+    let glyph = if open { theme::icon::CHEVRON_UP } else { theme::icon::CHEVRON_DOWN };
+    widgets::icon_at(ui, pos2(rect.right() - 18.0, rect.center().y), glyph, 14.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
     resp
 }
 
@@ -6871,8 +7116,8 @@ pub(super) fn settings_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 
 fn settings_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(theme::glass(0.06))
-        .stroke(egui::Stroke::new(1.0, theme::glass(0.05)))
+        .fill(theme::glass(0.05))
+        .stroke(egui::Stroke::new(1.0, theme::glass(0.08)))
         .corner_radius(theme::panel_radius())
         .inner_margin(egui::Margin::symmetric(20, 6))
 }
@@ -6895,7 +7140,7 @@ pub(super) fn settings_section(ui: &mut Ui, title: &str, value: Option<&str>, no
         return;
     }
     FILTER.with_borrow_mut(|f| {
-        f.section = title.to_owned();
+        f.section = super::sorts::fold(title);
         f.in_section = 0;
     });
     // In a child, for whether it had anything to show to decide if it takes up room.

@@ -635,6 +635,9 @@ pub struct App {
     /// The play generation ListenBrainz last heard about, its start time, accumulated
     /// listening duration (excluding seeks/pauses/buffering), and submission state.
     lb_scrobble: Option<integrations::LbScrobbleState>,
+    /// Incognito listening session: skips YouTube Music history/watchtime reporting,
+    /// local taste/recommendation recording, recent searches, and scrobbling.
+    pub incognito: bool,
     /// Last session's song, restored paused: Play starts it from here.
     resume_at: Option<Duration>,
     /// That song came from another device's queue, so playing it here is a new play.
@@ -1049,6 +1052,8 @@ pub struct App {
     hires_sources: Vec<String>,
     /// Each addon's on/off switch, parallel to [`Self::hires_sources`].
     hires_enabled: Vec<bool>,
+    /// Per-addon quality overrides, keyed by addon link (`"hi_res_lossless"`, `"lossless"`, `"high"`, `"low"`).
+    hires_qualities: HashMap<String, String>,
     /// The "+ Add a source" row is open.
     hires_adding: bool,
     /// What's typed in that row, before it's added.
@@ -1688,6 +1693,7 @@ impl App {
         // gives them now: this keeps them pointed at this exe's icon file (appicon.rs).
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
         crate::downloads::init(backend.data_dir(), &get("download_dir").unwrap_or_default(), crate::downloads::FileFormat::from_key(&get("download_format").unwrap_or_default()));
+        crate::downloads::set_allow_addons(get("download_from_addons").as_deref() == Some("1"));
         crate::lastfm::init(backend.data_dir());
         crate::listenbrainz::init(backend.data_dir());
         crate::local::init(backend.data_dir());
@@ -1723,6 +1729,8 @@ impl App {
         let hires_disabled: std::collections::HashSet<String> = hires_disabled_saved.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
         let hires_enabled: Vec<bool> = hires_sources.iter().map(|s| !hires_disabled.contains(s.as_str())).collect();
         let hires_on: Vec<&str> = hires_sources.iter().enumerate().filter(|(i, _)| hires_enabled[*i]).map(|(_, s)| s.as_str()).collect();
+        let hires_qualities: HashMap<String, String> = get("hires_qualities").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        backend.set_hires_qualities(&hires_qualities);
         backend.set_hires_source(&hires_on.join("\n"));
         let saved_prefer_atmos = get("prefer_atmos");
         #[cfg(not(windows))]
@@ -1837,6 +1845,7 @@ impl App {
             listenbrainz_show_token: false,
             listenbrainz_token_draft: String::new(),
             lb_scrobble: None,
+            incognito: false,
             resume_at: None,
             resume_counts: false,
             resume_as_song: false,
@@ -2052,12 +2061,7 @@ impl App {
             picked: false,
             coll_search: None,
             update_checked: None,
-            update_nightly: crate::update::launch_nightly(
-                get("update_channel").as_deref(),
-                get("last_version").as_deref(),
-                &crate::update::build_version(),
-                crate::update::flatpak(),
-            ),
+            update_nightly: false,
             update_announced: get("update_seen").into_iter().collect(),
             update_seen: get("update_seen"),
             notes_dialog: None,
@@ -2115,6 +2119,7 @@ impl App {
             signature_waiting: Default::default(),
             hires_sources,
             hires_enabled,
+            hires_qualities,
             hires_adding: false,
             hires_draft: String::new(),
             hires_focus: false,
@@ -3797,8 +3802,12 @@ impl eframe::App for App {
         }
         self.sync_discord(ctx);
         self.sync_song_notification(ctx);
-        self.sync_lastfm();
-        self.sync_listenbrainz();
+        if !self.incognito && (self.lastfm_user.is_some() || self.lastfm_busy.load(Ordering::Relaxed)) {
+            self.sync_lastfm();
+        }
+        if !self.incognito && (self.listenbrainz_user.is_some() || self.listenbrainz_busy.load(Ordering::Relaxed) || self.listenbrainz_web_busy) {
+            self.sync_listenbrainz();
+        }
         self.sync_speaker_search(ctx);
         // Toasts go by `clock`: an Undo's time runs out with the window hidden or covered
         // too, so they're timed, expired and settled above the hidden return — one that
@@ -4374,6 +4383,7 @@ impl App {
         let folder = crate::downloads::folder();
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
         storage.set_string("download_format", crate::downloads::format().key().to_owned());
+        storage.set_string("download_from_addons", b(crate::downloads::allow_addons()));
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         let (pa, pa_name) = self.pinned_a.clone().unzip();
@@ -4472,6 +4482,7 @@ impl App {
         crate::sources::store(self.backend.data_dir(), &crate::sources::Sources { hires_source: hires_source.clone(), hires_disabled: hires_disabled.clone() });
         storage.set_string("hires_source", hires_source);
         storage.set_string("hires_disabled", hires_disabled);
+        storage.set_string("hires_qualities", serde_json::to_string(&self.hires_qualities).unwrap_or_default());
         storage.set_string("prefer_atmos", b(self.prefer_atmos));
         #[cfg(windows)]
         {

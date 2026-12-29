@@ -423,7 +423,7 @@ impl App {
     }
 
     pub(super) fn settle_listening(&mut self) {
-        if let Some(w) = self.watched.take() {
+        if let Some(w) = self.watched.take() && !self.incognito {
             self.listening.note_left(w.track, w.started.unwrap_or_else(crate::unix_secs), w.played);
         }
     }

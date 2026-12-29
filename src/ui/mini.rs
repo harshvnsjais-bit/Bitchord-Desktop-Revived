@@ -597,6 +597,9 @@ pub struct Mini {
     pub cover_blur: f32,
     /// How visible the card's cover background is, in percent.
     pub cover_opacity: f32,
+    /// Whether the mini player (pill, card bars, strip) renders Liquid Glass effects
+    /// (frosted glass material, top specular sheen, bright rim).
+    pub liquid_glass: bool,
     /// How solid the pill's and the card's background is, in percent: lower, what's
     /// behind the window shows through it.
     pub pill_opacity: f32,
@@ -716,6 +719,7 @@ impl Mini {
             pill_extended: get("mini_pill_extended").is_some_and(|v| v == "1"),
             cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0).clamp(0.0, 10.0),
             cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(69.0).clamp(0.0, 100.0),
+            liquid_glass: get("mini_liquid_glass").is_none_or(|v| v == "1"),
             pill_opacity: get("mini_pill_opacity").and_then(|v| v.parse::<f32>().ok()).filter(|v| !v.is_nan()).unwrap_or(100.0).clamp(10.0, 100.0),
             artist_buf: String::new(),
             cover_tex: None,
@@ -941,6 +945,7 @@ impl Mini {
         storage.set_string("mini_pill_extended", if self.pill_extended { "1" } else { "0" }.into());
         storage.set_string("mini_cover_blur", self.cover_blur.to_string());
         storage.set_string("mini_cover_opacity", self.cover_opacity.to_string());
+        storage.set_string("mini_liquid_glass", if self.liquid_glass { "1" } else { "0" }.into());
         storage.set_string("mini_pill_opacity", self.pill_opacity.to_string());
         let strip_key = if pill_active() { "mini_pill_window" } else { "mini_window" };
         // The pill's own corner: the room around it in its window isn't part of its place.
@@ -1663,9 +1668,14 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         app.actions.push(Action::Mini(false));
     }
     ui.painter().rect_filled(full, theme::thumb_radius() + 1.0, theme::panel(0.62));
-    // The strip is its own window's backdrop — there is nothing behind it to frost — so
-    // it wears the glass language's hairline rim rather than a blur.
-    ui.painter().rect_stroke(full, theme::thumb_radius() + 1.0, egui::Stroke::new(1.0, theme::glass(0.12)), egui::StrokeKind::Inside);
+    // Symmetrical 1 px rim all the way around (no dark tint, no extra top line).
+    if app.mini.liquid_glass {
+        let r_all = theme::thumb_radius() + 1.0;
+        let rim = if theme::light() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(40) };
+        ui.painter().rect_stroke(full, r_all, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+    } else {
+        ui.painter().rect_stroke(full, theme::thumb_radius() + 1.0, egui::Stroke::new(1.0, theme::glass(0.08)), egui::StrokeKind::Inside);
+    }
 
     // An Automix handoff keeps the outgoing song here until the next one is louder.
     let hold = app.mix_hold().is_some();
@@ -2146,8 +2156,84 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
         }
     }
     if bg_alpha > 0.001 {
-        let rim = if theme::light() { Color32::from_white_alpha((115.0 * bg_alpha) as u8) } else { Color32::from_white_alpha((40.0 * bg_alpha) as u8) };
-        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+        if app.mini.liquid_glass {
+            // Soft, genuinely blurry frosted Liquid Glass (not dark tinted glass):
+            // blur the 64×64 cover art into a silky wash with a balanced readable frost scrim.
+            if !app.mini.cover_bg || grow <= 0.5 {
+                let covered = app.art_key.as_deref().filter(|id| held.as_ref().is_some_and(|t| &t.id == id)).zip(app.track_art.as_ref());
+                if let Some((id, art)) = covered {
+                    if app.mini.cover_tex.as_ref().is_none_or(|(key, _)| key != id) {
+                        let sz = crate::art::SIZE as usize;
+                        let mut buf = art.rgba.clone();
+                        let mut tmp = vec![0u8; buf.len()];
+                        // Two soft box-blur passes (radius 3) turn the art into a smooth frost.
+                        for _ in 0..2 {
+                            for y in 0..sz {
+                                for x in 0..sz {
+                                    let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                                    for dx in -3isize..=3 {
+                                        let xx = (x as isize + dx).clamp(0, sz as isize - 1) as usize;
+                                        let i = (y * sz + xx) * 4;
+                                        r += buf[i] as u32;
+                                        g += buf[i + 1] as u32;
+                                        b += buf[i + 2] as u32;
+                                        a += buf[i + 3] as u32;
+                                        n += 1;
+                                    }
+                                    let o = (y * sz + x) * 4;
+                                    tmp[o] = (r / n) as u8;
+                                    tmp[o + 1] = (g / n) as u8;
+                                    tmp[o + 2] = (b / n) as u8;
+                                    tmp[o + 3] = (a / n) as u8;
+                                }
+                            }
+                            for y in 0..sz {
+                                for x in 0..sz {
+                                    let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                                    for dy in -3isize..=3 {
+                                        let yy = (y as isize + dy).clamp(0, sz as isize - 1) as usize;
+                                        let i = (yy * sz + x) * 4;
+                                        r += tmp[i] as u32;
+                                        g += tmp[i + 1] as u32;
+                                        b += tmp[i + 2] as u32;
+                                        a += tmp[i + 3] as u32;
+                                        n += 1;
+                                    }
+                                    let o = (y * sz + x) * 4;
+                                    buf[o] = (r / n) as u8;
+                                    buf[o + 1] = (g / n) as u8;
+                                    buf[o + 2] = (b / n) as u8;
+                                    buf[o + 3] = (a / n) as u8;
+                                }
+                            }
+                        }
+                        let image = egui::ColorImage::from_rgba_unmultiplied([sz, sz], &buf);
+                        let tex = ui.ctx().load_texture("mini-pill-frost", image, egui::TextureOptions::LINEAR);
+                        app.mini.cover_tex = Some((id.to_owned(), tex));
+                    }
+                    if let Some((_, tex)) = &app.mini.cover_tex {
+                        let mut glass_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        glass_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                        let aspect = rect.width() / rect.height().max(1.0);
+                        let uv_size = if aspect >= 1.0 { vec2(1.0, 1.0 / aspect) } else { vec2(aspect, 1.0) };
+                        let uv = Rect::from_center_size(pos2(0.5, 0.5), uv_size);
+                        egui::Image::from_texture(tex).uv(uv).corner_radius(radius).tint(Color32::WHITE.gamma_multiply(0.70 * bg_alpha * solid)).paint_at(&glass_ui, rect);
+                    }
+                }
+            }
+            // Light neutral frosted scrim so text stays sharp without looking like black tinted glass.
+            let frost = if theme::light() {
+                Color32::from_white_alpha((172.0 * bg_alpha * solid) as u8)
+            } else {
+                theme::with_alpha(super::shell::base_color(app), 0.58 * bg_alpha * solid)
+            };
+            ui.painter().rect_filled(rect, radius, frost);
+            // Symmetrical 1 px rim on all four sides (no extra top line).
+            let rim = if theme::light() { Color32::from_white_alpha((130.0 * bg_alpha) as u8) } else { Color32::from_white_alpha((44.0 * bg_alpha) as u8) };
+            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+        } else {
+            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(0.10 * bg_alpha)), egui::StrokeKind::Inside);
+        }
     }
 
     // One fades out before the other fades in, inside the shape as it grows.
@@ -2684,12 +2770,16 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         if bg_alpha < 0.999 {
             let band = Rect::from_min_max(cr.min, pos2(cr.right(), cr.top() + HEADER_H))
                 .translate(vec2(0.0, -(1.0 - chrome) * HEADER_H));
-            let mat = glass::Material::island(app.accent_color(), CARD_RADIUS).without_blur();
             let share = 1.0 - bg_alpha;
             let mut band_ui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
             band_ui.set_clip_rect(cr.intersect(ui.clip_rect()));
             band_ui.multiply_opacity(share * chrome);
-            glass::paint(&band_ui, band, &mat);
+            if app.mini.liquid_glass {
+                let mat = glass::Material::island(app.accent_color(), CARD_RADIUS).without_blur();
+                glass::paint(&band_ui, band, &mat);
+            } else {
+                band_ui.painter().rect_filled(band, CARD_RADIUS, super::shell::base_color(app).gamma_multiply(0.92));
+            }
         }
         let card_enabled = ui.is_enabled();
         let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
@@ -2808,9 +2898,14 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
             // The frosted capsule the full window's island wears, frosted over the card's
             // own art (the glass rides the child UI's opacity, so it fades with `chrome`).
             // On a transparent lyrics card, skip the framebuffer blur grab over alpha=0 pixels.
-            let mat = glass::Material::island(app.accent_color(), bar.height() / 2.0);
-            let mat = if app.mini.transparent_lyrics { mat.without_blur() } else { mat };
-            glass::paint(&bar_ui, bar, &mat);
+            if app.mini.liquid_glass {
+                let mat = glass::Material::island(app.accent_color(), bar.height() / 2.0);
+                let mat = if app.mini.transparent_lyrics { mat.without_blur() } else { mat };
+                glass::paint(&bar_ui, bar, &mat);
+            } else {
+                bar_ui.painter().rect_filled(bar, bar.height() / 2.0, super::shell::base_color(app).gamma_multiply(0.94));
+                bar_ui.painter().rect_stroke(bar, bar.height() / 2.0, egui::Stroke::new(1.0, theme::glass(0.10)), egui::StrokeKind::Inside);
+            }
             // Faded out, its buttons mustn't take clicks meant for the lyrics.
             if chrome < 0.5 {
                 bar_ui.visuals_mut().disabled_alpha = 1.0;

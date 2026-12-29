@@ -828,7 +828,7 @@ impl App {
         use crate::update::{State, Updater};
         if self.updater.is_none() {
             let c = ctx.clone();
-            self.updater = Some(Updater::new(self.backend.data_dir(), self.update_nightly, move || c.request_repaint()));
+            self.updater = Some(Updater::new(self.backend.data_dir(), false, move || c.request_repaint()));
         }
         let Some(u) = self.updater.clone() else { return };
         let due = match self.update_checked {
@@ -851,6 +851,7 @@ impl App {
 
     /// Switch between the stable and nightly update channels, and look for an update
     /// on the new one right away.
+    #[allow(dead_code)]
     pub(super) fn set_update_nightly(&mut self, nightly: bool) {
         if nightly == self.update_nightly {
             return;
@@ -1155,7 +1156,7 @@ impl App {
                     self.show_window(ctx);
                 }
                 Cmd::SettingsAccount => nav_settings(self, super::pages::SettingsTab::Account),
-                Cmd::SettingsConnections => nav_settings(self, super::pages::SettingsTab::Connections),
+                Cmd::SettingsConnections => nav_settings(self, super::pages::SettingsTab::Account),
                 Cmd::SettingsDiscord => nav_settings(self, super::pages::SettingsTab::Discord),
                 Cmd::SettingsPlayback => nav_settings(self, super::pages::SettingsTab::Playback),
                 Cmd::SettingsEqualizer => {

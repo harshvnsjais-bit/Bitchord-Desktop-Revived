@@ -339,7 +339,7 @@ impl App {
 
     /// Record the thing the search's first click opened, once.
     pub(super) fn remember_search_click(&mut self, a: &Action) {
-        if !self.search_pending || !matches!(self.page, Page::Search(_)) {
+        if self.incognito || !self.search_pending || !matches!(self.page, Page::Search(_)) {
             return;
         }
         let Some(entry) = self.search_click_entry(a) else { return };

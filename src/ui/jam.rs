@@ -900,6 +900,16 @@ pub fn refused(app: &App, a: &Action) -> bool {
     }
 }
 
+/// Listen together rendered inside the Liquid Glass Settings modal (no outer page title).
+pub fn settings_body(app: &mut App, ui: &mut Ui) {
+    ui.add_space(6.0);
+    if app.jam.active() {
+        room(app, ui);
+    } else {
+        lobby(app, ui);
+    }
+}
+
 /// The sidebar's Listen together page.
 pub fn page(app: &mut App, ui: &mut Ui) {
     let avail = ui.available_width();

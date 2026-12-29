@@ -152,6 +152,11 @@ fn big_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool, width: f
 }
 
 fn breadcrumb(app: &mut App, ui: &mut Ui) {
+    // When rendered inside the Liquid Glass Settings modal, the modal header already
+    // shows the clickable "< Settings > Account > Transfer" breadcrumb.
+    if app.settings_open && app.settings_tab == super::pages::SettingsTab::Transfer {
+        return;
+    }
     let g = widgets::galley(ui, "Settings › Account › Transfer from Spotify", theme::regular(13.0), theme::text_dim(), 400.0);
     let (rect, resp) = ui.allocate_exact_size(g.size(), Sense::click());
     let resp = named(resp, tr!("transfer-back-settings")).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -236,7 +241,11 @@ fn setup(app: &mut App, ui: &mut Ui) {
         settings_card(ui, |ui| {
             setting_row(ui, tr!("transfer-youtube-sign-in"), Some(tr!("transfer-youtube-account")), |ui| {
                 if pill(ui, tr!("transfer-go-settings"), None, true).clicked() {
-                    app.actions.push(Action::Go(Page::Settings));
+                    if app.settings_open {
+                        super::pages::settings_open(app, super::pages::SettingsTab::Account);
+                    } else {
+                        app.actions.push(Action::Go(Page::Settings));
+                    }
                 }
             });
         });
@@ -1908,7 +1917,7 @@ pub fn settings_section(app: &mut App, ui: &mut Ui) {
         });
     });
     if open {
-        app.actions.push(Action::Go(Page::Transfer));
+        super::pages::settings_open(app, super::pages::SettingsTab::Transfer);
     }
 }
 
