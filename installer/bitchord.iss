@@ -12,7 +12,7 @@
 
 #define AppName "BitChord"
 #ifndef AppVersion
-#define AppVersion "4.0.4"
+#define AppVersion "4.0.5"
 #endif
 #define AppExe "bitchord.exe"
 #ifdef Arm64
@@ -35,9 +35,9 @@
 AppId={{44C00AFB-5305-4CCA-80C5-5F0D03AC0D29}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher=Loserdenji
-AppPublisherURL=https://github.com/LoserDenji/Bitchord-Desktop-Revived
-AppSupportURL=https://github.com/LoserDenji/Bitchord-Desktop-Revived/issues
+AppPublisher=harshvnsjais-bit
+AppPublisherURL=https://github.com/harshvnsjais-bit/Bitchord-Desktop-Revived
+AppSupportURL=https://github.com/harshvnsjais-bit/Bitchord-Desktop-Revived/issues
 ; A pre-2.0.3 install under the shared AppId may live somewhere custom: keep it.
 DefaultDirName={code:DefaultDir}
 DefaultGroupName={#AppName}

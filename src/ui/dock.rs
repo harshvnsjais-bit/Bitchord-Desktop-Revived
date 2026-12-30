@@ -758,37 +758,33 @@ fn lattice_snap(centers: &[f32], p: f32) -> usize {
 // ------------------------------------------------------------------ the dock
 
 /// One frame of the dock: the logo pill, the history in the top notch, the
-/// aligned Settings pill at the bottom left, the dock itself and the transfer
-/// card, each floating symmetrically along the left gutter's center axis.
+/// calm Settings button at the bottom left, the dock itself and the transfer
+/// card, each locked to the left gutter's exact center axis (`rail_w / 2`).
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
-    // The band they float in: clear of the titlebar's row above, the Settings pill
-    // (aligned with the bottom player island) below — and of the transfer card when up.
     let transferring = super::transfer::sidebar_visible(app, ctx.input(|i| i.time));
-    let top = f32::from(titlebar::top_margin(16, 32.0)) + titlebar::below_lights(ctx);
-    // The history notch hangs from the window's top left: the logo pill sits
-    // under it, and where there is none the pair floats beside the pill.
     let notch = titlebar::notch_shown(ctx);
-    let pill = Rect::from_min_size(
-        pos2((shell::rail_w() - PILL_W) / 2.0, if notch { top.max(titlebar::notch_height() + 8.0) } else { top }),
-        vec2(PILL_W, PILL_W),
-    );
+    // Shared top horizon with the upper-right Incognito / Refresh / Account pill.
+    let top_y = shell::top_row_y(ctx);
+    const LOGO_D: f32 = PILL_W;
+    let axis_x = shell::rail_w() / 2.0;
+    let pill = Rect::from_min_size(pos2(axis_x - LOGO_D / 2.0, top_y), vec2(LOGO_D, LOGO_D));
     logo_pill(app, ctx, pill);
     history(app, ctx, notch, pill);
     let foot_rect = foot_pill(app, ctx);
     let bottom = (foot_rect.top() - 16.0).min(screen.bottom() - shell::island_band()) - if transferring { 80.0 } else { 0.0 };
-    let dock_top = (pill.bottom() + 18.0).min(bottom);
+    let dock_top = (pill.bottom() + 16.0).min(bottom);
     dock(app, ctx, dock_top, bottom);
     if transferring {
         cards(app, ctx, foot_rect.top() - 12.0);
     }
 }
 
-/// Settings and the update badge, floating in a symmetrical Liquid Glass pill at
-/// the bottom left aligned with the upper BitChord logo pill and middle dock
-/// (`left = (rail_w - PILL_W) / 2`, `bottom = screen.bottom() - BAR_FOOT`).
-/// Mirrors the `56 × 56` top logo pill and shares the exact height & baseline of
-/// the floating player bar island beside it.
+/// Settings and the update badge at the bottom left, locked to the left gutter's
+/// center axis and sharing the exact horizontal midline of the floating player
+/// bar island (`screen.bottom() - BAR_FOOT - BAR_H / 2`). Drawn without a heavy
+/// extra glass ball so the left rail stays calm and uncluttered; an active ring
+/// or hover wash appears cleanly on interaction.
 fn foot_pill(app: &mut App, ctx: &egui::Context) -> Rect {
     let screen = ctx.content_rect();
     let update = app.updater.as_ref().map(|u| u.state());
@@ -798,18 +794,15 @@ fn foot_pill(app: &mut App, ctx: &egui::Context) -> Rect {
         }
         _ => (None, false),
     };
-    let h = if version.is_some() { PILL_W + 42.0 } else { PILL_W };
-    let left = (shell::rail_w() - PILL_W) / 2.0;
-    let body = Rect::from_min_size(pos2(left, screen.bottom() - shell::BAR_FOOT - h), vec2(PILL_W, h));
-    let alpha = app.look().app.sidebar_alpha.max(0.3);
+    let axis_x = shell::rail_w() / 2.0;
+    let settings_center = pos2(axis_x, screen.bottom() - shell::BAR_FOOT - shell::BAR_H / 2.0);
+    let h = if version.is_some() { 44.0 + 42.0 } else { 44.0 };
+    let body = Rect::from_min_size(pos2(axis_x - 22.0, settings_center.y + 22.0 - h), vec2(44.0, h));
     egui::Area::new(egui::Id::unique("dock-foot"))
         .order(egui::Order::Middle)
         .fixed_pos(body.min)
         .show(ctx, |ui| {
             ui.set_clip_rect(screen);
-            let m = glass::Material::panel(app.accent_color(), alpha, PILL_W / 2.0);
-            glass::paint(ui, body, &m);
-            let settings_center = pos2(body.center().x, body.bottom() - PILL_W / 2.0);
             let open = app.settings_open || matches!(app.page, Page::Settings);
             let srect = Rect::from_center_size(settings_center, Vec2::splat(ITEM_PILL));
             let sresp = ui.interact(srect, egui::Id::unique("dock-foot-settings"), Sense::click());
@@ -817,10 +810,11 @@ fn foot_pill(app: &mut App, ctx: &egui::Context) -> Rect {
             let sh = theme::anim_bool(ui.ctx(), sresp.id.with("h"), sresp.hovered(), 0.14);
             let accent = app.accent_color();
             if open {
-                ui.painter().circle_filled(settings_center, ITEM_PILL / 2.0, theme::with_alpha(accent, 0.28));
+                ui.painter().circle_filled(settings_center, ITEM_PILL / 2.0, theme::with_alpha(accent, 0.24));
                 ui.painter().circle_stroke(settings_center, ITEM_PILL / 2.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.45)));
             } else if sh > 0.0 {
-                ui.painter().circle_filled(settings_center, ITEM_PILL / 2.0, theme::glass(0.10 * sh));
+                ui.painter().circle_filled(settings_center, ITEM_PILL / 2.0, theme::glass(0.11 * sh));
+                ui.painter().circle_stroke(settings_center, ITEM_PILL / 2.0, egui::Stroke::new(1.0, theme::glass(0.16 * sh)));
             }
             let icon_color = if open { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), sh) };
             glyphs::draw(ui, settings_center, glyphs::LUCIDE_GLYPH, glyphs::SETTINGS, icon_color);
@@ -828,15 +822,16 @@ fn foot_pill(app: &mut App, ctx: &egui::Context) -> Rect {
                 open_page(app, Page::Settings);
             }
             if let Some(v) = version {
-                let ucenter = pos2(body.center().x, body.top() + 26.0);
-                let urect = Rect::from_center_size(ucenter, Vec2::splat(38.0));
+                let ucenter = pos2(body.center().x, body.top() + 18.0);
+                let urect = Rect::from_center_size(ucenter, Vec2::splat(36.0));
                 let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
                 let uresp = ui.interact(urect, egui::Id::unique("dock-foot-update"), Sense::click());
                 let uresp = named(uresp, title)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
                 let uh = theme::anim_bool(ui.ctx(), uresp.id.with("h"), uresp.hovered(), 0.14);
-                ui.painter().circle_filled(ucenter, 18.0, theme::with_alpha(accent, 0.22 + 0.12 * uh));
+                ui.painter().circle_filled(ucenter, 17.0, theme::with_alpha(accent, 0.22 + 0.12 * uh));
+                ui.painter().circle_stroke(ucenter, 17.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.42)));
                 glyphs::draw(ui, ucenter, glyphs::LUCIDE_GLYPH, glyphs::SPARKLES, theme::text());
                 if uresp.clicked() {
                     if available {
@@ -850,17 +845,26 @@ fn foot_pill(app: &mut App, ctx: &egui::Context) -> Rect {
     body
 }
 
-/// The fork's logomark, in a pill of the dock's own width at the band's top —
-/// part of the background's own glass rather than chrome to be clicked: every
-/// page wears it, and nothing answers it.
+/// The fork's logomark in a quiet circular glass badge matching the upper-right
+/// pill's exact height (`44 × 44`), vertical horizon, glass weight, and rim.
 fn logo_pill(app: &App, ctx: &egui::Context, rect: Rect) {
+    let radius = rect.height() / 2.0;
+    let ambient = glass::ambient(ctx);
+    let rim_col = if theme::light() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(38) };
     egui::Area::new(egui::Id::unique("dock-chrome"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
             ui.allocate_ui(rect.size(), |ui| {
-                let m = glass::Material::panel(app.accent_color(), app.look().app.sidebar_alpha.max(0.3), rect.width() / 2.0);
-                glass::paint(ui, rect, &m);
+                ui.painter().add(egui::epaint::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if theme::light() { 18 } else { 48 }),
+                }.as_shape(rect, radius));
+                glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(radius));
+                ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, rim_col), egui::StrokeKind::Inside);
+                let _ = app;
                 let at = Rect::from_center_size(rect.center(), Vec2::splat(32.0));
                 shell::app_logo(ui, at, theme::with_alpha(Color32::WHITE, 1.0), "bitchord-logomark", shell::LOGOMARK);
             })
@@ -1097,11 +1101,17 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
             // only, so the page beneath keeps its clicks wherever the pill isn't.
             ui.allocate_exact_size(canvas.size(), Sense::hover());
 
-            // The dock's own glass surface + delicate outer capsule edge highlight.
+            // Unified quiet glass matching the top logo badge and upper-right pill.
             let dock_r = pill_rect.width() / 2.0;
-            let m = glass::Material::panel(app.accent_color(), app.look().app.sidebar_alpha.max(0.35), dock_r);
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme::light() { 18 } else { 48 }),
+            }.as_shape(pill_rect, dock_r));
+            let m = glass::Material::card(glass::ambient(ctx)).at_radius(dock_r);
             glass::paint(ui, pill_rect, &m);
-            let outer_rim = if theme::light() { Color32::from_white_alpha(95) } else { Color32::from_white_alpha(34) };
+            let outer_rim = if theme::light() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(38) };
             ui.painter().rect_stroke(pill_rect, dock_r, egui::Stroke::new(1.0, outer_rim), egui::StrokeKind::Inside);
 
             // The drag: a press anywhere on the pill picks the selection up and

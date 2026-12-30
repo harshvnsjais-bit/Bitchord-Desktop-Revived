@@ -333,6 +333,16 @@ fn update_card(app: &mut App, ui: &mut Ui, icon_x: f32, a: f32, collapsed: bool,
 }
 
 /// Sidebar width expanded and collapsed to an icon rail (points).
+/// Shared top-row Y coordinate so the left logo badge / sidebar header and the
+/// right Incognito · Refresh · Account pill always sit on the exact same horizon.
+pub fn top_row_y(ctx: &egui::Context) -> f32 {
+    (if super::titlebar::notch_shown(ctx) {
+        super::titlebar::notch_height() + 10.0
+    } else {
+        14.0
+    }) + super::titlebar::below_lights(ctx)
+}
+
 pub const SIDEBAR_W: f32 = 236.0;
 pub const RAIL_W: f32 = 76.0;
 
@@ -831,20 +841,26 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             });
         }
     };
+    // Match the exact top horizon, 44 pt height, glass material, and rim of the
+    // upper-left BitChord logo badge / sidebar row so both corners sit dead level.
+    let screen = ui.ctx().content_rect();
+    let top_y = top_row_y(ui.ctx());
+    let right_aligned = panel.right() - super::titlebar::right_gap(ui.ctx(), row, 16.0);
+    let rim_col = if theme::light() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(38) };
     if in_notch {
         let pill_w = if app.loading { 112.0 } else { 82.0 };
-        let pill_r = Rect::from_min_size(pos2(right - pill_w, panel.top() + 2.0), vec2(pill_w, 40.0));
+        let pill_r = Rect::from_min_size(pos2(right_aligned - pill_w, screen.top() + top_y + 6.0), vec2(pill_w, 44.0));
         egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(pill_r.min).show(ui.ctx(), |ui| {
             let (rect, _) = ui.allocate_exact_size(pill_r.size(), Sense::hover());
             ui.painter().add(egui::epaint::Shadow {
                 offset: [0, 4],
                 blur: 14,
                 spread: 0,
-                color: Color32::from_black_alpha(if theme::light() { 20 } else { 54 }),
-            }.as_shape(rect, 20.0));
-            glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(20.0));
+                color: Color32::from_black_alpha(if theme::light() { 18 } else { 48 }),
+            }.as_shape(rect, 22.0));
+            glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(22.0));
             let rim = if app.incognito { theme::with_alpha(incog_accent, 0.52) } else { rim_col };
-            ui.painter().rect_stroke(rect, 20.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, 22.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
             if app.loading {
                 let sr = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(18.0));
                 let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
@@ -859,19 +875,18 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         });
     } else {
         let pill_w = if app.loading { 150.0 } else { 122.0 };
-        let pill_r = Rect::from_min_size(pos2(right - pill_w, panel.top() + 2.0), vec2(pill_w, 42.0));
+        let pill_r = Rect::from_min_size(pos2(right_aligned - pill_w, screen.top() + top_y + 6.0), vec2(pill_w, 44.0));
         egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(pill_r.min).show(ui.ctx(), |ui| {
             let (rect, _) = ui.allocate_exact_size(pill_r.size(), Sense::hover());
             ui.painter().add(egui::epaint::Shadow {
-                offset: [0, 5],
-                blur: 16,
+                offset: [0, 4],
+                blur: 14,
                 spread: 0,
-                color: Color32::from_black_alpha(if theme::light() { 22 } else { 58 }),
-            }.as_shape(rect, 21.0));
-            glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(21.0));
-            ui.painter().rect_filled(rect, 21.0, theme::glass(0.05));
+                color: Color32::from_black_alpha(if theme::light() { 18 } else { 48 }),
+            }.as_shape(rect, 22.0));
+            glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(22.0));
             let rim = if app.incognito { theme::with_alpha(incog_accent, 0.52) } else { rim_col };
-            ui.painter().rect_stroke(rect, 21.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, 22.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
             if app.loading {
                 let sr = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(18.0));
                 let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));

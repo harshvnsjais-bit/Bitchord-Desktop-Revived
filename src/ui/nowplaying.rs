@@ -583,217 +583,407 @@ fn edge_volume(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if app.np_vol_dial { volume_dial(app, ui, full, content) } else { volume_bar(app, ui, full, content) }
 }
 
-/// The volume along the view's left edge: the margin stays empty until the pointer
-/// comes into it, then a bar grows in — dragged or clicked like any slider, its foot
-/// a mute, the wheel a nudge. The view keeps its breathing room; the edge only has
-/// to be asked.
+/// The volume along the view's left edge: a frosted Liquid Glass capsule in the
+/// spirit of Samsung One UI that glides smoothly out of the bezel when the pointer
+/// approaches. A thick rounded pill fills fluidly from bottom to top, with a
+/// subtle grip notch, floating percentage chip while adjusting, and an integrated
+/// round mute button at the foot.
 fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let open_id = egui::Id::unique("np-vol-open");
     let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    // The window's resize border owns the outermost sliver in a layer above this
-    // one, so the hover is read from the pointer's position rather than egui's
-    // `rect_contains_pointer`, which would report the border's verdict instead.
     let hover = |r: Rect| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    // The strip that wakes the bar starts past the resize border; once awake, the
-    // bar's own ground holds it — and any press, so a drag past the track doesn't
-    // leave the knob behind a closing bar.
-    let strip = Rect::from_min_max(pos2(full.left() + 5.0, content.top()), pos2(full.left() + 38.0, content.bottom()));
-    let h = (content.height() * 0.55).clamp(150.0, 320.0);
-    let track = Rect::from_center_size(pos2(full.left() + 16.0, content.center().y), vec2(6.0, h));
-    let ground = Rect::from_min_max(pos2(full.left(), track.top() - 6.0), pos2(full.left() + 34.0, track.bottom() + 42.0));
+    let pill_w = 46.0;
+    let h = (content.height() * 0.44).clamp(196.0, 292.0);
+    let center_y = content.center().y;
+    let margin_left = 14.0;
+    let resting = Rect::from_center_size(pos2(full.left() + margin_left + pill_w * 0.5, center_y), vec2(pill_w, h));
+    // Generous wake strip past the resize border; once awake, the capsule's own
+    // ground (or an active drag anywhere) keeps it open smoothly.
+    let strip = Rect::from_min_max(pos2(full.left() + 5.0, content.top()), pos2(full.left() + 48.0, content.bottom()));
+    let ground = resting.expand2(vec2(18.0, 14.0));
     let open = hover(strip) || (was && (hover(ground) || ui.input(|i| i.pointer.any_down())));
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
-    let reveal = theme::anim_bool(ui.ctx(), "np-vol-reveal", open, 0.15);
-    if reveal <= 0.001 {
+    let reveal = theme::anim_bool_soft(ui.ctx(), "np-vol-reveal", open, 0.22);
+    if reveal <= 0.002 {
         return;
     }
+
+    let slide_x = -(pill_w + margin_left + 10.0) * (1.0 - reveal);
+    let pill = resting.translate(vec2(slide_x, 0.0));
     let locked = app.volume_locked();
-        let vol = super::shell::volume_now(app);
-        let mut resp = ui.interact(
-            track.expand2(vec2(5.0, 0.0)),
-            egui::Id::unique("np-vol"),
-            if locked { Sense::hover() } else { Sense::click_and_drag() },
-        );
-        if !locked {
-            resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-        }
-        let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
-        resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
-        if !locked {
-            if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-                super::shell::set_volume(app, ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
-            }
-            if resp.hovered() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0 {
-                    super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
-                }
-            }
-        }
-  
-    // The pill the bar sits in, glass over whatever cover the background carries.
-    let pill = Rect::from_min_max(pos2(track.left() - 8.0, track.top() - 8.0), pos2(track.right() + 8.0, track.bottom() + 40.0));
-    ui.painter().rect_filled(pill, pill.width() / 2.0, theme::shade(0.30 * reveal));
-    let tw = 3.0 + 1.5 * vh;
-    let tr = Rect::from_center_size(track.center(), vec2(tw, track.height()));
-    ui.painter().rect_filled(tr, tw / 2.0, theme::with_alpha(Color32::WHITE, 0.22 * reveal));
-    let now = super::shell::volume_now(app);
-    let fill = Rect::from_min_size(pos2(tr.left(), tr.bottom() - tr.height() * now), vec2(tw, tr.height() * now));
-    let (bar, knob) = if locked {
-        (Color32::from_white_alpha(150), Color32::from_white_alpha(200))
-    } else if app.accent_controls {
-        let a = app.accent_color();
-        (a, a)
-    } else {
-        (Color32::WHITE, Color32::WHITE)
-    };
-    ui.painter().rect_filled(fill, tw / 2.0, theme::with_alpha(bar, reveal));
-    let knob_at = pos2(tr.center().x, tr.bottom() - tr.height() * now);
-    ui.painter().circle_filled(knob_at, 4.5 + 1.5 * vh, theme::with_alpha(knob, reveal));
-    if vh > 0.0 {
-        // How loud it stands, said beside the knob only while the bar is being held.
-        let at = pos2(pill.right() + 6.0, knob_at.y);
-        let pct = if locked { "100% (Locked)".to_owned() } else { format!("{}%", (now * 100.0).round()) };
-        ui.painter().text(at, egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * reveal));
-    }
-    // The mute at the pill's foot, the player bar's own trip.
-    let m = Rect::from_center_size(pos2(pill.center().x, pill.bottom() - 15.0), Vec2::splat(26.0));
+    let vol = super::shell::volume_now(app);
+
+    // Mute button lives at the bottom of the capsule; register its interaction
+    // first so clicks on the speaker puck never nudge the slider behind it.
+    let mute_size = 34.0;
+    let m = Rect::from_center_size(pos2(pill.center().x, pill.bottom() - 24.0), Vec2::splat(mute_size));
+    let track_top = pill.top() + 18.0;
+    let track_bot = m.top() - 14.0;
+    let track_hit = Rect::from_min_max(pos2(pill.left() + 4.0, track_top - 4.0), pos2(pill.right() - 4.0, track_bot + 4.0));
+
     let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
     if !locked {
         mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
     } else {
         mresp = mresp.on_hover_text("Volume locked at 100%");
     }
-    let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
-    if mh > 0.0 && !locked {
-        ui.painter().circle_filled(m.center(), 15.0, theme::glass(0.09 * mh));
-    }
-    let mute_ink = if locked { theme::text_faint() } else { theme::lerp_color(theme::text_dim(), theme::text(), mh.max(reveal)) };
-    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], mute_ink);
-    if !locked && mresp.clicked() {
-        super::shell::toggle_mute(app, ui.ctx());
-    }
-}
-
-/// The volume at the screen's left edge: a half disc pressed flat against it, its rim
-/// running the whole window edge with no spacing. The level is a neon arc round the
-/// rim — the foot silence, the crown full — the number at its heart, the speaker a
-/// mute. Dragged up and down along the rim like the arc reads it, the wheel a nudge.
-/// Only its own ground wakes it: the edge stays empty until the pointer comes onto
-/// the half disc, then the dial grows in.
-fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
-    let open_id = egui::Id::unique("np-vol-open");
-    let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    // The window's resize border owns the outermost sliver in a layer above this
-    // one, so the hover is read from the pointer's position rather than egui's
-    // `rect_contains_pointer`, which would report the border's verdict instead.
-    let hover_pos = ui.input(|i| i.pointer.hover_pos());
-    let r = 74.0;
-    // The flat side sits on the window's left edge, centred on the view: no spacing
-    // anywhere, the dial hanging off the screen's border like the reference's.
-    let at = pos2(full.left(), content.center().y);
-    let dial = Rect::from_min_size(pos2(full.left(), at.y - r), vec2(r, r * 2.0));
-    // Its own ground, and nothing else: on the half disc (the corners of its rect
-    // are air), a touch past the rim so the edge is easy to catch.
-    let over = |p: Pos2, pad: f32| dial.expand(pad).contains(p) && p.distance(at) <= r + pad;
-    // Once awake, the dial's own ground holds it — and any press, so a drag off the
-    // dial doesn't drop it mid-turn.
-    let open = hover_pos.is_some_and(|p| over(p, 12.0)) || (was && (hover_pos.is_some_and(|p| over(p, 10.0)) || ui.input(|i| i.pointer.any_down())));
-    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
-    let reveal = theme::anim_bool(ui.ctx(), "np-vol-reveal", open, 0.15);
-    if reveal <= 0.001 {
-        return;
-    }
-    let locked = app.volume_locked();
-    let vol = super::shell::volume_now(app);
-    let mut resp = ui.interact(
-        dial,
-        egui::Id::unique("np-vol"),
-        if locked { Sense::hover() } else { Sense::click_and_drag() },
-    );
+    let mut resp = ui.interact(track_hit, egui::Id::unique("np-vol"), if locked { Sense::hover() } else { Sense::click_and_drag() });
     if !locked {
-        resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        let cursor = if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand };
+        resp = resp.on_hover_cursor(cursor);
     }
-    let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
+    let active_drag = !locked && resp.dragged();
+    let vh = theme::anim_bool_soft(ui.ctx(), resp.id.with("h"), resp.hovered() || active_drag, 0.16);
     resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
-    // Round the rim the way the arc reads it: the foot silence, the crown full, a
-    // drag up the half disc louder and down quieter.
+
     if !locked {
-        if let Some(p) = resp.interact_pointer_pos()
-            && (resp.dragged() || resp.clicked())
-        {
-            let a = (p.y - at.y).atan2(p.x - at.x);
-            super::shell::set_volume(app, ((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
+        if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
+            super::shell::set_volume(app, ((track_bot - p.y) / (track_bot - track_top)).clamp(0.0, 1.0));
         }
-        if resp.hovered() {
+        if resp.hovered() || mresp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
-            }
-        }
-    }
-    // The disc: darker than the old pill, so the gauge reads over whatever the
-    // background carries, with a rim to lift it off the art. The window clips its
-    // half past the edge — the flat side is the screen's own border.
-    let outer = ui.clip_rect();
-    ui.set_clip_rect(Rect::from_min_max(pos2(outer.left().max(full.left()), (outer.top()).max(full.top())), pos2(outer.right(), outer.bottom())));
-    ui.painter().circle_filled(at, r, theme::shade(0.60 * reveal));
-    ui.painter().circle_stroke(at, r, egui::Stroke::new(1.0, theme::glass(0.10 * reveal)));
-    // The level as a neon arc: from the dial's foot, round the rim and up to where
-    // the volume puts it — a notch stays at the foot, as in the reference, so full
-    // never closes. egui can't blur; layered strokes stand in for the glow, lit a
-    // touch stronger while it has the pointer.
-    let accent = if app.accent_controls { app.accent_color() } else { Color32::WHITE };
-    let len = std::f32::consts::PI * vol.clamp(0.0, 1.0);
-    let steps = 48;
-    let arc_r = r - 9.0;
-    let pts: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let a = std::f32::consts::FRAC_PI_2 - len * i as f32 / steps as f32;
-            at + vec2(a.cos(), a.sin()) * arc_r
-        })
-        .collect();
-    for (w, a) in [(9.0, 0.10), (5.5, 0.22), (2.8 + 0.6 * vh, 1.0)] {
-        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.clone(), egui::epaint::PathStroke::new(w, theme::with_alpha(accent, a * reveal)))));
-    }
-    // Round caps: egui paths end square, the reference's glow doesn't.
-    if len > 0.01 {
-        for p in [pts[0], *pts.last().unwrap()] {
-            ui.painter().circle_filled(p, 1.5, theme::with_alpha(accent, reveal));
-        }
-    }
-    // The level, said the way the reference says it: MAX near the crown, the bare
-    // number under way, both at the heart of the half disc.
-    let label = if locked { "LOCK".to_owned() } else if vol >= 0.995 { "MAX".to_owned() } else { format!("{}", (vol * 100.0).round()) };
-    ui.painter().text(pos2(at.x + r * 0.5, at.y - 24.0), egui::Align2::CENTER_CENTER, &label, theme::bold(if locked { 20.0 } else { 26.0 }), theme::with_alpha(Color32::WHITE, reveal));
-    // The speaker in its puck under the number: a click mutes (the player bar's own
-    // trip), a hover rings it in the accent, as the reference's hovered icon.
-    let chip = Rect::from_center_size(pos2(at.x + r * 0.5, at.y + 26.0), Vec2::splat(34.0));
-    let mut mresp = ui.interact(chip, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
-    if !locked {
-        mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    } else {
-        mresp = mresp.on_hover_text("Volume locked at 100%");
-    }
-    let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
-    ui.painter().circle_filled(chip.center(), 17.0, theme::glass(0.10 * reveal));
-    if mh > 0.0 && !locked {
-        ui.painter().circle_stroke(chip.center(), 19.0, egui::Stroke::new(2.0, theme::with_alpha(accent, mh * reveal)));
-    }
-    let chip_ink = if locked { theme::text_faint() } else { Color32::WHITE };
-    glyphs::draw(ui, chip.center(), 17.0, glyphs::VOLUME[glyphs::volume_step(vol)], theme::with_alpha(chip_ink, reveal));
-    ui.set_clip_rect(outer);
-    if !locked {
-        if mresp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+                super::shell::set_volume(app, (super::shell::volume_now(app) + scroll * app.volume_per_px()).clamp(0.0, 1.0));
             }
         }
         if mresp.clicked() {
             super::shell::toggle_mute(app, ui.ctx());
         }
     }
+
+    let now = super::shell::volume_now(app);
+    // Smooth glide for clicks/wheel nudges; snap instantaneously while dragging.
+    let vis_id = egui::Id::unique("np-vol-vis");
+    let vis = if active_drag {
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, now));
+        now
+    } else {
+        let prev = ui.ctx().data(|d| d.get_temp::<f32>(vis_id)).unwrap_or(now);
+        let next = prev + (now - prev) * 0.28;
+        let next = if (next - now).abs() < 0.002 { now } else { ui.ctx().request_repaint(); next };
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, next));
+        next
+    };
+
+    let outer = ui.clip_rect();
+    ui.set_clip_rect(Rect::from_min_max(pos2(outer.left().max(full.left()), outer.top().max(full.top())), pos2(outer.right(), outer.bottom())));
+
+    let ambient = super::glass::ambient(ui.ctx());
+    let light = theme::light();
+    let pill_r = pill.width() * 0.5;
+    // Soft ambient elevation shadow beneath the frosted capsule.
+    ui.painter().add(egui::Shadow {
+        offset: [0, 8],
+        blur: 22,
+        spread: 0,
+        color: Color32::from_black_alpha(if light { 28 } else { 78 }),
+    }.as_shape(pill, pill_r));
+    // Real frosted Liquid Glass backdrop with specular bevel.
+    super::glass::paint(ui, pill, &super::glass::Material::island(ambient, pill_r));
+    // Delicate specular inner rim for that crisp One UI / glass edge.
+    ui.painter().rect_stroke(
+        pill.shrink(0.5),
+        pill_r,
+        egui::Stroke::new(1.0, Color32::from_white_alpha(if light { 120 } else { 42 })),
+        egui::StrokeKind::Inside,
+    );
+
+    // Thick Samsung One UI–style rounded volume track & fluid fill.
+    let tw = 14.0 + 4.0 * vh;
+    let tr = Rect::from_min_max(pos2(pill.center().x - tw * 0.5, track_top), pos2(pill.center().x + tw * 0.5, track_bot));
+    let tr_r = tw * 0.5;
+    let track_bg = if light { Color32::from_black_alpha(28) } else { Color32::from_white_alpha(30) };
+    ui.painter().rect_filled(tr, tr_r, track_bg);
+    ui.painter().rect_stroke(
+        tr,
+        tr_r,
+        egui::Stroke::new(0.75, Color32::from_white_alpha(if light { 70 } else { 22 })),
+        egui::StrokeKind::Inside,
+    );
+
+    let (fill_col, glow_col) = if locked {
+        (Color32::from_white_alpha(150), Color32::from_white_alpha(40))
+    } else if app.accent_controls {
+        let a = app.accent_color();
+        (a, theme::with_alpha(a, 0.28))
+    } else if light {
+        (Color32::from_gray(28), Color32::from_black_alpha(30))
+    } else {
+        (Color32::from_white_alpha(238), Color32::from_white_alpha(45))
+    };
+
+    if vis > 0.004 {
+        let fill_h = (tr.height() * vis).max(tw.min(tr.height()));
+        let fill_r = Rect::from_min_size(pos2(tr.left(), tr.bottom() - fill_h), vec2(tw, fill_h));
+        if vh > 0.05 && !locked {
+            ui.painter().rect_filled(fill_r.expand(2.5 * vh), tr_r + 2.5 * vh, theme::with_alpha(glow_col, vh));
+        }
+        ui.painter().rect_filled(fill_r, tr_r, fill_col);
+        // Subtle top catchlight & grip tick inside the filled pill.
+        let tick_y = fill_r.top() + (tw * 0.5).min(fill_h * 0.5);
+        let tick_w = (tw * 0.42) * (0.65 + 0.35 * vh);
+        let tick_ink = if !app.accent_controls && !light {
+            Color32::from_black_alpha((80.0 + 70.0 * vh) as u8)
+        } else {
+            Color32::from_white_alpha((130.0 + 90.0 * vh) as u8)
+        };
+        ui.painter().line_segment(
+            [pos2(tr.center().x - tick_w * 0.5, tick_y), pos2(tr.center().x + tick_w * 0.5, tick_y)],
+            egui::Stroke::new(2.0, tick_ink),
+        );
+    }
+
+    // Subtle divider between the slider well and mute puck.
+    ui.painter().line_segment(
+        [pos2(pill.center().x - 10.0, m.top() - 7.0), pos2(pill.center().x + 10.0, m.top() - 7.0)],
+        egui::Stroke::new(1.0, Color32::from_white_alpha(if light { 50 } else { 26 })),
+    );
+
+    // Integrated circular Liquid Glass mute button.
+    let mh = theme::anim_bool_soft(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.16);
+    let puck_bg = if light {
+        Color32::from_black_alpha((16.0 + 22.0 * mh) as u8)
+    } else {
+        Color32::from_white_alpha((18.0 + 30.0 * mh) as u8)
+    };
+    ui.painter().circle_filled(m.center(), mute_size * 0.5, puck_bg);
+    if mh > 0.01 && !locked {
+        let ring = if app.accent_controls { app.accent_color() } else { theme::text() };
+        ui.painter().circle_stroke(m.center(), mute_size * 0.5, egui::Stroke::new(1.25, theme::with_alpha(ring, 0.55 * mh)));
+    }
+    let mute_ink = if locked {
+        theme::text_faint()
+    } else if now <= 0.001 {
+        if app.accent_controls { app.accent_color() } else { Color32::from_rgb(255, 110, 110) }
+    } else {
+        theme::lerp_color(theme::text_dim(), theme::text(), 0.55 + 0.45 * mh)
+    };
+    glyphs::draw(ui, m.center(), 15.5, glyphs::VOLUME[glyphs::volume_step(now)], mute_ink);
+
+    ui.set_clip_rect(outer);
+
+    // Floating Liquid Glass percentage chip beside the knob while hovering/dragging.
+    if vh > 0.01 {
+        let pct_text = if locked { "LOCK".to_owned() } else { format!("{}%", (now * 100.0).round()) };
+        let badge_w = if locked { 48.0 } else { 44.0 };
+        let track_y = (tr.bottom() - tr.height() * vis).clamp(tr.top() + 12.0, tr.bottom() - 12.0);
+        let badge = Rect::from_center_size(pos2(pill.right() + 10.0 + badge_w * 0.5, track_y), vec2(badge_w, 24.0));
+        super::glass::paint(ui, badge, &super::glass::Material::card(ambient).at_radius(12.0));
+        ui.painter().rect_stroke(badge.shrink(0.5), 12.0, egui::Stroke::new(0.75, Color32::from_white_alpha(if light { 100 } else { 38 })), egui::StrokeKind::Inside);
+        ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, pct_text, theme::semibold(11.5), theme::with_alpha(theme::text(), vh));
+    }
+}
+
+/// The volume at the screen's left edge: a frosted Liquid Glass half-disc gliding
+/// smoothly out of the bezel. An inset glowing arc runs safely along the rim (never
+/// clipped flat at 0% or 100%), with a subtle frosted track behind it, matched round
+/// end caps, smooth volume interpolation, crisp percentage readout, and a priority
+/// glass mute puck.
+fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
+    let open_id = egui::Id::unique("np-vol-open");
+    let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let r = 92.0;
+    let at_rest = pos2(full.left(), content.center().y);
+    let resting_dial = Rect::from_min_size(pos2(full.left(), at_rest.y - r), vec2(r, r * 2.0));
+    let over = |p: Pos2, pad: f32| resting_dial.expand(pad).contains(p) && p.distance(at_rest) <= r + pad;
+    let open = hover_pos.is_some_and(|p| over(p, 14.0)) || (was && (hover_pos.is_some_and(|p| over(p, 12.0)) || ui.input(|i| i.pointer.any_down())));
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let reveal = theme::anim_bool_soft(ui.ctx(), "np-vol-reveal", open, 0.22);
+    if reveal <= 0.002 {
+        return;
+    }
+
+    let slide_x = -(r + 12.0) * (1.0 - reveal);
+    let at = pos2(at_rest.x + slide_x, at_rest.y);
+    let dial = Rect::from_min_size(pos2(at.x, at.y - r), vec2(r, r * 2.0));
+    let locked = app.volume_locked();
+    let vol = super::shell::volume_now(app);
+
+    // Safe angular inset so even the outermost glow and round end caps stay fully
+    // inside the window edge (never sliced flat at 0% or 100%).
+    const ARC_PAD: f32 = 0.20;
+    let start_ang = std::f32::consts::FRAC_PI_2 - ARC_PAD;
+    let end_ang = -std::f32::consts::FRAC_PI_2 + ARC_PAD;
+    let sweep = start_ang - end_ang;
+
+    // Register the mute puck FIRST so clicking it never adjusts the dial volume.
+    let inner_x = at.x + 36.0;
+    let chip = Rect::from_center_size(pos2(inner_x, at.y + 24.0), Vec2::splat(34.0));
+    let mut mresp = ui.interact(chip, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
+    if !locked {
+        mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        mresp = mresp.on_hover_text("Volume locked at 100%");
+    }
+
+    let mut resp = ui.interact(dial, egui::Id::unique("np-vol"), if locked { Sense::hover() } else { Sense::click_and_drag() });
+    let inside_disc = |p: Pos2| p.x >= at.x - 4.0 && p.distance(at) <= r + 14.0;
+    if !locked && hover_pos.is_some_and(inside_disc) {
+        let cursor = if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand };
+        resp = resp.on_hover_cursor(cursor);
+    }
+    let active_drag = !locked && resp.dragged() && resp.interact_pointer_pos().is_some_and(|p| p.distance(at) <= r + 56.0 || was);
+    let vh = theme::anim_bool_soft(ui.ctx(), resp.id.with("h"), (resp.hovered() && hover_pos.is_some_and(inside_disc)) || active_drag, 0.16);
+    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
+
+    if !locked {
+        if let Some(p) = resp.interact_pointer_pos()
+            && (active_drag || (resp.clicked() && inside_disc(p)))
+        {
+            // Clamp dx >= 0 so dragging near/left of the bezel never wraps atan2 across ±PI.
+            let dx = (p.x - at.x).max(0.0);
+            let a = (p.y - at.y).atan2(dx).clamp(end_ang, start_ang);
+            super::shell::set_volume(app, ((start_ang - a) / sweep).clamp(0.0, 1.0));
+        }
+        if (resp.hovered() && hover_pos.is_some_and(inside_disc)) || mresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                super::shell::set_volume(app, (super::shell::volume_now(app) + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+            }
+        }
+        if mresp.clicked() {
+            super::shell::toggle_mute(app, ui.ctx());
+        }
+    }
+
+    let now = super::shell::volume_now(app);
+    let vis_id = egui::Id::unique("np-vol-vis");
+    let vis = if active_drag {
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, now));
+        now
+    } else {
+        let prev = ui.ctx().data(|d| d.get_temp::<f32>(vis_id)).unwrap_or(now);
+        let next = prev + (now - prev) * 0.28;
+        let next = if (next - now).abs() < 0.002 { now } else { ui.ctx().request_repaint(); next };
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, next));
+        next
+    };
+
+    let outer = ui.clip_rect();
+    ui.set_clip_rect(Rect::from_min_max(pos2(outer.left().max(full.left()), outer.top().max(full.top())), pos2(outer.right(), outer.bottom())));
+
+    let ambient = super::glass::ambient(ui.ctx());
+    let light = theme::light();
+    // Exact circular layers (avoids the rounded-rect shader clamping radius when clipped
+    // at the left edge, which previously turned the dial into a squished stadium).
+    for (extra, a) in [(14.0, 0.06), (8.0, 0.11), (3.5, 0.16)] {
+        ui.painter().circle_filled(at + vec2(2.0, 2.0), r + extra, Color32::from_black_alpha((255.0 * a * if light { 0.55 } else { 1.0 }) as u8));
+    }
+    let base = if light { Color32::from_rgb(245, 246, 250) } else { Color32::from_rgb(18, 20, 26) };
+    let tinted = theme::lerp_color(base, ambient, if light { 0.08 } else { 0.16 });
+    ui.painter().circle_filled(at, r, theme::with_alpha(tinted, if light { 0.86 } else { 0.78 }));
+    // Subtle inner specular sheen crescent + crisp outer hairline rim.
+    let sheen_steps = 36;
+    let sheen_pts: Vec<Pos2> = (0..=sheen_steps)
+        .map(|i| {
+            let a = -0.35 - 1.10 * i as f32 / sheen_steps as f32;
+            at + vec2(a.cos(), a.sin()) * (r - 1.5)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(
+        sheen_pts,
+        egui::epaint::PathStroke::new(1.5, Color32::from_white_alpha(if light { 170 } else { 70 })),
+    )));
+    ui.painter().circle_stroke(at, r - 0.5, egui::Stroke::new(1.0, Color32::from_white_alpha(if light { 120 } else { 44 })));
+
+    // Frosted background track arc spanning the full inset range with matched round caps.
+    let arc_r = r - 12.0;
+    let steps = 56;
+    let track_pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start_ang - sweep * i as f32 / steps as f32;
+            at + vec2(a.cos(), a.sin()) * arc_r
+        })
+        .collect();
+    let track_w = 5.5;
+    let track_col = if light { Color32::from_black_alpha(30) } else { Color32::from_white_alpha(34) };
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(track_pts.clone(), egui::epaint::PathStroke::new(track_w, track_col))));
+    for p in [track_pts[0], *track_pts.last().unwrap()] {
+        ui.painter().circle_filled(p, track_w * 0.5, track_col);
+    }
+
+    // Active glowing volume arc — round caps match EVERY glow layer's stroke width so
+    // ends look like a smooth neon tube instead of flat protruding bars.
+    let accent = if locked {
+        Color32::from_white_alpha(150)
+    } else if app.accent_controls {
+        app.accent_color()
+    } else if light {
+        Color32::from_gray(24)
+    } else {
+        Color32::WHITE
+    };
+    let clamped = vis.clamp(0.0, 1.0);
+    let len = sweep * clamped;
+    if clamped > 0.004 {
+        let active_steps = ((steps as f32 * clamped).ceil() as usize).max(2);
+        let pts: Vec<Pos2> = (0..=active_steps)
+            .map(|i| {
+                let a = start_ang - len * i as f32 / active_steps as f32;
+                at + vec2(a.cos(), a.sin()) * arc_r
+            })
+            .collect();
+        let core_w = 5.0 + 0.8 * vh;
+        let ends = [pts[0], *pts.last().unwrap()];
+        for (w, a) in [(core_w + 7.5, 0.09 + 0.05 * vh), (core_w + 3.5, 0.20 + 0.07 * vh), (core_w, 1.0)] {
+            let col = theme::with_alpha(accent, a);
+            ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.clone(), egui::epaint::PathStroke::new(w, col))));
+            // Only cap the opaque core layer so translucent glow layers never double-blend into bright tip dots.
+            if a >= 0.999 {
+                for p in ends {
+                    ui.painter().circle_filled(p, w * 0.5, col);
+                }
+            }
+        }
+    }
+
+    // Crisp centered readout tucked well clear of the inner edge of the arc (r=80, w/2=3).
+    let label = if locked {
+        "LOCK".to_owned()
+    } else if now >= 0.995 {
+        "MAX".to_owned()
+    } else {
+        format!("{}", (now * 100.0).round())
+    };
+    ui.painter().text(
+        pos2(inner_x, at.y - 20.0),
+        egui::Align2::CENTER_CENTER,
+        &label,
+        theme::bold(if locked { 16.0 } else if now >= 0.995 { 19.0 } else { 22.0 }),
+        theme::text(),
+    );
+    if !locked && now < 0.995 {
+        ui.painter().text(
+            pos2(inner_x, at.y - 3.0),
+            egui::Align2::CENTER_CENTER,
+            "VOL",
+            theme::semibold(8.5),
+            theme::text_faint(),
+        );
+    }
+
+    let mh = theme::anim_bool_soft(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.16);
+    let puck_bg = if light {
+        Color32::from_black_alpha((20.0 + 22.0 * mh) as u8)
+    } else {
+        Color32::from_white_alpha((24.0 + 30.0 * mh) as u8)
+    };
+    ui.painter().circle_filled(chip.center(), 17.0, puck_bg);
+    ui.painter().circle_stroke(chip.center(), 17.0, egui::Stroke::new(0.75, Color32::from_white_alpha(if light { 85 } else { 36 })));
+    if mh > 0.01 && !locked {
+        ui.painter().circle_stroke(chip.center(), 18.5, egui::Stroke::new(1.75, theme::with_alpha(accent, 0.78 * mh)));
+    }
+    let chip_ink = if locked {
+        theme::text_faint()
+    } else if now <= 0.001 {
+        if app.accent_controls { app.accent_color() } else { Color32::from_rgb(255, 110, 110) }
+    } else {
+        theme::text()
+    };
+    glyphs::draw(ui, chip.center(), 16.0, glyphs::VOLUME[glyphs::volume_step(now)], chip_ink);
+
+    ui.set_clip_rect(outer);
 }
 
 /// What's heard while the sleeve shows `track`: a handoff's outgoing song stands in for

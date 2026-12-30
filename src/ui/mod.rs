@@ -4066,10 +4066,11 @@ impl eframe::App for App {
             use crate::preset::SidebarStyle;
             let side_alpha = app_style.sidebar_alpha.clamp(0.0, 1.0);
             let accent = self.accent_color();
-            // The logo's row is 32 points tall. On macOS it starts below the traffic
-            // lights, which have the top row to themselves.
+            // The logo's row (32 pt tall) shares the exact vertical center of the
+            // 56 pt logo badge and 44 pt upper-right pill (`shell::top_row_y + 28`).
             let below = titlebar::below_lights(&ctx) as i8;
-            let side_margin = egui::Margin { left: 14, right: 14, top: titlebar::top_margin(16, 32.0) + below, bottom: 16 };
+            let side_top = (shell::top_row_y(&ctx) + 12.0).round() as i8;
+            let side_margin = egui::Margin { left: 14, right: 14, top: side_top, bottom: 16 };
             // The glass sidebar's frame is see-through: the frosted panel is painted
             // inside, at the rect the margins leave (glass.rs), so the animated
             // background blurs through it instead of standing under a flat veil.
@@ -4081,8 +4082,9 @@ impl eframe::App for App {
                 SidebarStyle::Transparent => (egui::Frame::new().inner_margin(side_margin), None),
                 SidebarStyle::Solid => (egui::Frame::new().fill(look.solid()).inner_margin(side_margin), None),
                 SidebarStyle::Floating => {
-                    let outer = egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 };
-                    let inner = egui::Margin::symmetric(12, 14);
+                    let outer = egui::Margin { left: 10, right: 4, top: shell::top_row_y(&ctx).round() as i8, bottom: 16 };
+                    let inner = egui::Margin { left: 12, right: 12, top: 6, bottom: 14 };
+                    let _ = below;
                     (
                         egui::Frame::new().outer_margin(outer).inner_margin(inner),
                         Some((inner, glass::Material::panel(accent, side_alpha.max(0.3), (theme::panel_radius().max(12)) as f32))),

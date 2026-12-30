@@ -1,10 +1,10 @@
 [package]
 name = "bitchord"
-version = "4.0.4"
+version = "4.0.5"
 edition = "2024"
 license = "GPL-3.0-only"
-authors = ["Loserdenji"]
-repository = "https://github.com/LoserDenji/Bitchord-Desktop-Revived"
+authors = ["harshvnsjais-bit"]
+repository = "https://github.com/harshvnsjais-bit/Bitchord-Desktop-Revived"
 description = "Native BitChord client"
 
 [dependencies]

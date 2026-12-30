@@ -31,6 +31,10 @@ fn main() {
         }
         winresource::WindowsResource::new()
             .set_icon("assets/icon/icon.ico")
+            .set("CompanyName", "harshvnsjais-bit")
+            .set("ProductName", "BitChord")
+            .set("FileDescription", "BitChord")
+            .set("OriginalFilename", "bitchord.exe")
             .set_manifest(MANIFEST)
             .compile()
             .expect("failed to embed Windows icon");
