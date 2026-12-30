@@ -3797,11 +3797,6 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
             }
         }
         divider(ui);
-        // Listen together stays right inside the Liquid Glass Settings modal under Account.
-        if open_row(ui, tr!("nav-listen-together"), &format!("Play the same music at the same moment, on up to {} devices.", crate::jam::DEFAULT_MEMBERS)) {
-            settings_open(app, SettingsTab::ListenTogether);
-        }
-        divider(ui);
         let phone_desc = match app.connect.active_remote_name() {
             Some(phone) => format!("Connected to {phone} · play on BitChord for Android over Wi-Fi, hotspot, or USB tethering."),
             None => "Play on BitChord for Android over the same Wi-Fi, hotspot, or USB tethering.".to_owned(),

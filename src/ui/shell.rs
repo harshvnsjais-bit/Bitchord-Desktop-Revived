@@ -1651,8 +1651,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let narrow = cap.width() < 550.0;
     let pad = 16.0;
     let run_w = if narrow { 112.0 } else { 184.0 };
-    // The speed button, when shown, takes a slot of its own at the right end.
-    let right_w = if app.tempo_on { 198.0 } else { 165.0 };
+    // Listen together + the speed button (when shown) slot in on the right beside output.
+    let right_w = if app.tempo_on { 231.0 } else { 198.0 };
     let run_l = cap.left() + pad;
     let right_l = cap.right() - pad - right_w;
     let lcd_l = run_l + run_w + 8.0;
@@ -1976,9 +1976,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // A steered phone that says its volume is the one the bar shows and turns.
     let vol = volume_now(app);
     let rslot = |i: usize| right_l + 21.0 + i as f32 * 33.0;
-    // With the speed button on, it slots in beside the output button and the volume
-    // moves a slot along, as in the reference's own order.
-    let vol_at = if app.tempo_on { 5 } else { 4 };
+    // With Listen together beside output (and speed when on), the volume moves along cleanly.
+    let vol_at = if app.tempo_on { 6 } else { 5 };
     let vol_r = Rect::from_center_size(pos2(rslot(vol_at), cy), Vec2::splat(28.0));
     let slider = Rect::from_min_size(pos2(vol_r.left() - 136.0, cy - 10.0), vec2(129.0, 20.0));
     let open_id = ui.scope_id().with("bar-vol");
@@ -2134,6 +2133,34 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         };
         glyphs::draw(ui, r.rect.center(), 18.0, glyph, tint);
         super::pages::play_on_menu(app, &r, 320.0);
+        // Listen together (Spotify Jam style): opens the Liquid Glass party page.
+        let jam_live = app.jam.active();
+        let jam_open = app.page == Page::Jam;
+        let jam_tip = if jam_live {
+            format!("{} · {} listening", tr!("nav-listen-together"), app.jam.member_count().max(1))
+        } else {
+            tr!("nav-listen-together").to_owned()
+        };
+        let r = rbtn(ui, 4, "jam", &jam_tip);
+        let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
+        let jam_col = if jam_live {
+            theme::GREEN
+        } else if jam_open {
+            accent
+        } else {
+            ink(h)
+        };
+        glyphs::draw(ui, r.rect.center(), 18.0, glyphs::USERS, jam_col);
+        if jam_live {
+            let dot = r.rect.center() + vec2(8.0, -7.0);
+            let pulse = (0.5 + 0.5 * (ui.input(|i| i.time) as f32 * 3.2).sin()).clamp(0.0, 1.0);
+            ui.painter().circle_filled(dot, 4.2 + 1.2 * pulse, theme::with_alpha(theme::GREEN, 0.28 * (1.0 - 0.35 * pulse)));
+            ui.painter().circle_filled(dot, 2.5, theme::GREEN);
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        if r.clicked() {
+            app.actions.push(Action::Go(Page::Jam));
+        }
     } else {
         volume_slider(app, ui, slider, "bar");
     }
@@ -2170,7 +2197,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             (!bypassed && app.reverb > 0).then(|| tr!("player-reverb-amount", percent = app.reverb)),
         ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let name = if details.is_empty() { "Playback speed".to_owned() } else { format!("Playback speed · {details}") };
-        let resp = rbtn(ui, 4, "tempo", &name);
+        let resp = rbtn(ui, 5, "tempo", &name);
         tempo_button(app, ui, resp, accent, cap.bottom());
     }
 
