@@ -200,6 +200,20 @@ impl Material {
         }
     }
 
+    /// Crystal-clear translucent Liquid Glass panel: deep backdrop blur, very light
+    /// surface tint so the underlying album-art colors glow cleanly through, and a
+    /// uniform flat rim (no directional top bevel highlight).
+    pub fn clear(ambient: Color32, radius: f32) -> Self {
+        Self {
+            blur: 38.0,
+            tint: tint(if crate::theme::light() { 0.40 } else { 0.26 }),
+            radius,
+            ambient,
+            sheen: 0.0,
+            over_page: false,
+        }
+    }
+
     /// Menus — the right-click ones and the button popups that open the same rows: a
     /// card's quiet frost, at the corner radius egui's menus wear (the preset's panel
     /// radius, floored at 12, as the dialogs').

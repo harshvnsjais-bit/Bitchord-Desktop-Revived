@@ -103,6 +103,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
+            Page::Recap => super::recap::page(app, ui),
             Page::Connect => super::connect::page(app, ui),
             Page::PhoneConnect => super::connect::phone_page(app, ui),
         }
@@ -188,6 +189,8 @@ impl Rows {
             number,
             rank: false,
             show_album,
+            plays_col: false,
+            plays: None,
             current: self.current.is(&t.id),
             playing: self.playing,
             accent: self.accent,
@@ -2497,7 +2500,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 72.0), pos2(bleed.right(), bleed.bottom())), theme::with_alpha(foot, 0.0), foot);
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom()), pos2(bleed.right(), bleed.bottom() + 110.0)), foot, theme::with_alpha(foot, 0.0));
     // The words keep the page's own width — only the image goes through.
-    let x = if docked { super::shell::rail_w() + PAGE_INSET as f32 } else { bleed.left() + PAGE_INSET as f32 };
+    let x = if docked { super::dock::current_gutter_w(ui.ctx()) + PAGE_INSET as f32 } else { bleed.left() + PAGE_INSET as f32 };
     // The buttons ride the banner's foot, centred on the page and cut exactly in half
     // by its bottom edge — half over the art, half over the melt — which leaves the art
     // above them to the name. The website's play circle in the accent, with the shuffle
@@ -2509,7 +2512,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let cy = bleed.bottom();
     let gap = play_r + side_r + 12.0;
     // The buttons centre on the page, not on the banner: only the image crosses.
-    let cx = (if docked { super::shell::rail_w() } else { bleed.left() } + bleed.right()) / 2.0;
+    let cx = (if docked { super::dock::current_gutter_w(ui.ctx()) } else { bleed.left() } + bleed.right()) / 2.0;
     // The transparent discs take their colour from the art they sit on; the glyphs stay
     // white on the dark pages, the theme's own ink on light ones.
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };

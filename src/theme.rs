@@ -469,6 +469,27 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
+/// `c`, with only as much black mixed in as it takes to reach this contrast on a light `bg`.
+pub fn deepen(c: Color32, bg: Color32, ratio: f32) -> Color32 {
+    toward(c, Color32::BLACK, bg, ratio)
+}
+
+fn toward(c: Color32, end: Color32, bg: Color32, ratio: f32) -> Color32 {
+    if contrast(c, bg) >= ratio {
+        return c;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(lerp_color(c, end, mid), bg) >= ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_color(c, end, hi)
+}
+
 // ------------------------------------------------------------------ motion
 
 pub fn ease_out(t: f32) -> f32 {
@@ -612,6 +633,8 @@ pub mod icon {
     pub const SHRINK: char = '\u{e220}';
     pub const UPLOAD: char = '\u{e19e}';
     pub const USERS: char = '\u{e1a4}';
+    /// Not in the icon font: `icon_at` draws Lucide's chart-no-axes-column for it.
+    pub const CHART: char = '\u{f0000}';
     pub const DISC_3: char = '\u{e494}';
     pub const COPY: char = '\u{e09e}';
     pub const LINK: char = '\u{e102}';
@@ -1516,10 +1539,10 @@ fn visuals() -> egui::Visuals {
     let pr = egui::CornerRadius::same(p.app.panel_radius.clamp(0.0, 32.0) as u8);
     v.window_corner_radius = pr;
     v.menu_corner_radius = egui::CornerRadius::same(menu_radius() as u8);
-    // egui's own popups (context menus, combo lists) sit on the glass language's hairline
-    // and a shadow that starts wide and quiet, not a hard drop.
-    v.window_stroke = egui::Stroke::new(1.0, glass(0.10));
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 14], blur: 40, spread: 0, color: shade(if light() { 0.14 } else { 0.46 }) };
+    // Avoid epaint 0.37's large-blur Shadow tessellation spokes on small hover tooltips;
+    // glass::popup menus already manage their own frosted depth and rim cleanly.
+    v.window_stroke = egui::Stroke::new(1.0, glass(0.12));
+    v.popup_shadow = egui::epaint::Shadow::NONE;
     let r = egui::CornerRadius::same(p.chrome.radius.clamp(2.0, 28.0) as u8);
     for (w, fill) in [
         (&mut v.widgets.inactive, glass(0.06)),
