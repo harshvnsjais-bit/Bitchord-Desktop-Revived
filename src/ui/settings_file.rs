@@ -37,7 +37,7 @@ pub const KEYS: &[&str] = &[
     // Look
     "appearance", "theme", "font", "accent_controls", "dynamic_colours", "dynamic_playing", "anim_bg",
     "reactive_bg", "disable_blur", "sidebar_collapsed", "artist_column", "reduce_motion",
-    "rubber_band", "cover_fx", "np_art", "np_bg", "np_vol_dial", "np_visualizer", "visual_preset",
+    "rubber_band", "cover_fx", "cover_shape", "np_art", "np_bg", "np_vol_dial", "np_visualizer", "visual_preset",
     // Lyrics
     "show_roman", "roman_only", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_offset",
     "lyric_trim_word", "lyric_trim_line", "lyric_scale", "lyric_glow", "lyric_glow_strength",
@@ -60,7 +60,7 @@ const NUMBERS: &[&str] = &[
 /// The preferences saved as a word or a short line of text.
 const TEXT: &[&str] = &[
     "normalize", "reverb_room", "jiosaavn_quality", "language", "appearance", "theme", "font",
-    "lyric_providers", "lyric_lang", "lyric_look", "lyric_font", "signature_api", "np_bg", "np_visualizer",
+    "lyric_providers", "lyric_lang", "lyric_look", "lyric_font", "signature_api", "cover_shape", "np_bg", "np_visualizer",
     "visual_preset", "update_channel", "download_format",
 ];
 /// No text preference comes close to this long.

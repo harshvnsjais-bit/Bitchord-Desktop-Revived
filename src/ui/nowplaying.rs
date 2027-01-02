@@ -545,29 +545,47 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         }
     }
 
-    // Corner toggles, both bottom-right: up next in the corner, lyrics beside it. Each
-    // lights up while its panel is the one showing; clicking the lit one returns to the
-    // artwork alone — the same trip the ⋯ menu's rows and the L/Q keys make.
+    // Bottom-right unified Liquid Glass capsule holding Lyrics and Up next side by side
+    // with a uniform 1 px rim and accent-tinted active indicator.
     let accent = app.accent_color();
     let ink = |h: f32| theme::lerp_color(theme::text_dim(), theme::text(), h);
+    let cap_rect = Rect::from_min_size(pos2(area.right() - 88.0, area.bottom() - 41.0), vec2(86.0, 42.0));
+    super::glass::paint(ui, cap_rect, &super::glass::Material::clear(accent, 21.0));
+    ui.painter().rect_stroke(cap_rect, 21.0, egui::Stroke::new(1.0, Color32::from_white_alpha(46)), egui::StrokeKind::Inside);
+    ui.painter().line_segment(
+        [pos2(cap_rect.center().x, cap_rect.top() + 11.0), pos2(cap_rect.center().x, cap_rect.bottom() - 11.0)],
+        egui::Stroke::new(1.0, Color32::from_white_alpha(26)),
+    );
     let corner = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
-        let r = Rect::from_center_size(center, Vec2::splat(34.0));
+        let r = Rect::from_center_size(center, Vec2::splat(36.0));
         let resp = ui.interact(r, egui::Id::unique(("np-corner", key)), Sense::click());
         named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
     };
-    let r = corner(ui, pos2(area.right() - 64.0, area.bottom() - 20.0), "lyrics", tr!("settings-lyrics"));
+    let r = corner(ui, pos2(cap_rect.left() + 22.0, cap_rect.center().y), "lyrics", tr!("settings-lyrics"));
     let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15);
     let on = app.np_tab == NpTab::Lyrics && !no_lyrics;
-    ui.painter().circle_filled(r.rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
+    if on || h > 0.01 {
+        let fill = if on { theme::with_alpha(accent, 0.22 + 0.08 * h) } else { theme::glass(0.10 * h) };
+        ui.painter().circle_filled(r.rect.center(), 16.0, fill);
+    }
+    if on {
+        ui.painter().circle_stroke(r.rect.center(), 16.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.42)));
+    }
     glyphs::draw(ui, r.rect.center(), 18.0, if on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if on { accent } else { ink(h) });
     if r.clicked() {
         app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
         app.queue_open = false;
     }
-    let r = corner(ui, pos2(area.right() - 20.0, area.bottom() - 20.0), "queue", tr!("ui-up-next"));
+    let r = corner(ui, pos2(cap_rect.right() - 22.0, cap_rect.center().y), "queue", tr!("ui-up-next"));
     let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15);
     let on = app.np_tab == NpTab::UpNext;
-    ui.painter().circle_filled(r.rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
+    if on || h > 0.01 {
+        let fill = if on { theme::with_alpha(accent, 0.22 + 0.08 * h) } else { theme::glass(0.10 * h) };
+        ui.painter().circle_filled(r.rect.center(), 16.0, fill);
+    }
+    if on {
+        ui.painter().circle_stroke(r.rect.center(), 16.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.42)));
+    }
     glyphs::draw(ui, r.rect.center(), 18.0, glyphs::QUEUE, if on { accent } else { ink(h) });
     if r.clicked() {
         app.toggle_queue();
@@ -1459,10 +1477,25 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let look = app.look();
     let cs = &look.cover;
     let side = art_side(cs, col);
-    let art = Rect::from_center_size(pos2(col.center().x, col.top() + side / 2.0 + (col.height() - side - 190.0).max(0.0) * 0.42), Vec2::splat(side));
-    let round = cs.shape != Shape::Rounded;
-    let radius = if round { side / 2.0 } else { cs.radius.clamp(0.0, side / 2.0) };
+    let shape = app.cover_shape.unwrap_or(cs.shape);
+    let round = shape != Shape::Rounded;
+    let panel_h = 166.0;
+    let inset = if round { 0.0 } else if side < 290.0 { 8.0 } else { 10.0 };
+    let overlap = if round { -18.0 } else { 54.0 };
+    let extra = if round { 0.0 } else { panel_h + inset - overlap };
+    let card_h = side + extra;
+    let total_h = if round { side + 18.0 + panel_h } else { card_h };
+    let top_y = col.top() + (col.height() - total_h).max(0.0) * 0.18;
+    let art = Rect::from_min_size(pos2(col.center().x - side / 2.0, top_y), vec2(side, card_h));
+    let radius = if round { side / 2.0 } else { cs.radius.clamp(16.0, side / 2.0) };
     let cr = egui::CornerRadius::same(radius.min(255.0) as u8);
+    let panel = if round {
+        Rect::from_min_size(pos2(art.left(), art.bottom() + 18.0), vec2(side, panel_h))
+    } else {
+        Rect::from_min_max(pos2(art.left() + inset, art.bottom() - inset - panel_h), pos2(art.right() - inset, art.bottom() - inset))
+    };
+    let panel_r = if round { 20.0 } else { (radius - inset).max(12.0) };
+    let pad_x = if round { 16.0 } else if side < 290.0 { 12.0 } else { 16.0 };
     // BitChord-PC's artwork flight: while the sheet flies, the sleeve stands where
     // the pill's art is and grows into the column's place, its corner coming with it
     // from the pill's own 6 px to the sleeve's. It rides above the chrome fade — it
@@ -1497,13 +1530,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         let tint = Color32::from_gray((cs.brightness.clamp(0.1, 1.0) * 255.0) as u8);
         if round {
             // Reduce motion (Settings › Appearance) stops the spin, not the shape.
-            if cs.shape == Shape::Record && playing(app) && !app.reduce_motion {
+            if shape == Shape::Record && playing(app) && !app.reduce_motion {
                 let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
                 app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
             }
-            let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
+            let angle = if shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
             widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, track, angle, tint, px);
-            if cs.shape == Shape::Record {
+            if shape == Shape::Record {
                 // Vinyl: faint grooves and a spindle hole.
                 let p = ui.painter();
                 for i in 1..6 {
@@ -1513,7 +1546,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
                 p.circle_filled(drawn.center(), drawn.width() * 0.022, Color32::from_rgb(10, 10, 12));
             }
         } else {
-            widgets::paint_song_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
+            widgets::paint_song_cover_xfade_fill_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
             // The song's animated cover over the still until its first frame arrives:
             // Apple's clip for its release, or Spotify's canvas where Apple has none.
             if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
@@ -1522,19 +1555,34 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             if cs.brightness < 0.99 {
                 ui.painter().rect_filled(drawn, drawn_cr, theme::shade(1.0 - cs.brightness));
             }
+            if !flying {
+                ui.painter().rect_stroke(drawn, drawn_cr, egui::Stroke::new(1.0, Color32::from_white_alpha(34)), egui::StrokeKind::Inside);
+            }
         }
     }
     ui.set_opacity(saved);
-    // Stats for nerds, on the foot of the sleeve: what the decoder is being fed.
-    nerd_stats(app, ui, art, round);
+    // Stats for nerds, sitting cleanly above the glass control box (or on the disc foot).
+    let stats_rect = if round { art } else { Rect::from_min_max(art.min, pos2(art.right(), (panel.top() - 4.0).max(art.top() + 24.0))) };
+    nerd_stats(app, ui, stats_rect, round);
     // The wheel over the cover sets the volume.
     app.volume_wheel.cover(ui, art, round);
-    // Title and artists: 17 semibold over 15 secondary, left-aligned to the art.
-    let w = side;
-    let x0 = art.left();
-    let info_y = art.bottom() + 22.0;
+
+    // Unified frosted Liquid Glass box holding Title, Artist, Seek, and Transport —
+    // nestled inside the lower portion of the extended sleeve (or below a round disc).
+    // Uses real GPU dual-Kawase backdrop blur over the live cover pixels with a uniform
+    // 1 px rim on all four sides (no directional top highlight).
+    let p_accent = app.accent_color();
+    super::glass::paint(ui, panel, &super::glass::Material::clear(p_accent, panel_r));
+    let veil_a = if theme::light() { 26 } else { 78 };
+    ui.painter().rect_filled(panel, panel_r, Color32::from_black_alpha(veil_a));
+    ui.painter().rect_stroke(panel, panel_r, egui::Stroke::new(1.0, Color32::from_white_alpha(52)), egui::StrokeKind::Inside);
+
+    // Title and artists: 17 semibold over 15 secondary, left-aligned inside the glass box.
+    let w = panel.width() - pad_x * 2.0;
+    let x0 = panel.left() + pad_x;
+    let info_y = panel.top() + 14.0;
     // The star and the ⋯ menu share the information line's right end.
-    let text_w = w - 76.0;
+    let text_w = (w - 76.0).max(40.0);
     widgets::title_at(ui, pos2(x0, info_y), &track.title, track.explicit, theme::semibold(17.0), Color32::WHITE, text_w);
     // Each artist opens their own page (features included); the album follows the
     // artist behind an em dash, as the reference writes the line.
@@ -1578,7 +1626,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         .as_ref()
         .filter(|r| r.song.as_ref().is_some_and(|s| s.id == heard.id))
         .map_or_else(|| app.song_is_liked(&heard.id), |r| r.liked);
-    let star = Rect::from_center_size(pos2(art.right() - 55.0, info_y + 14.0), Vec2::splat(30.0));
+    let star = Rect::from_center_size(pos2(panel.right() - pad_x - 54.0, info_y + 16.0), Vec2::splat(30.0));
     let sr = ui.interact(star, ui.scope_id().with(("np-like", &heard.id)), Sense::click());
     let sr = named(sr, if liked { "Remove from favourites" } else { "Add to favourites" }).on_hover_cursor(egui::CursorIcon::PointingHand);
     // Held, the star drains and the like goes only once the hold is done (see `ratings`).
@@ -1589,6 +1637,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let disc = (0.09 + 0.07 * sh + 0.05 * pop).min(0.30);
     if disc > 0.0 {
         ui.painter().circle_filled(star.center(), 15.0, theme::glass(disc));
+        let srim = theme::lerp_color(Color32::from_white_alpha((30.0 + 28.0 * sh) as u8), theme::with_alpha(app.accent_color(), 0.45), pop);
+        ui.painter().circle_stroke(star.center(), 15.0, egui::Stroke::new(1.0, srim));
     }
     let dim = 0.85 + 0.15 * sh;
     let tint = theme::lerp_color(theme::with_alpha(Color32::WHITE, dim), app.accent_color(), pop);
@@ -1605,7 +1655,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     // The song's options, beside the star. The lyrics settings keep their place in it
     // even when the answer came back empty — the Search lyrics row inside them is the
     // recovery for a song nobody has lyrics for (the panel itself is closed then).
-    let options = Rect::from_center_size(pos2(art.right() - 15.0, info_y + 14.0), Vec2::splat(34.0));
+    let options = Rect::from_center_size(pos2(panel.right() - pad_x - 16.0, info_y + 16.0), Vec2::splat(34.0));
     options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some()), false);
 
     // Seek: a 4 px line that grows under the pointer, its times below.
@@ -1644,7 +1694,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let open_id = egui::Id::unique("np-heat-open");
     let heat = (total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
     let heat_was = if heat.is_some() { ui.ctx().data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
-    let hit = Rect::from_min_size(pos2(x0, info_y + 55.0), vec2(w, 16.0));
+    let hit = Rect::from_min_size(pos2(x0, info_y + 47.0), vec2(w, 16.0));
     // Shown, the graph's strip over the line joins the seek's target: pointed at, it
     // stays up, and a click on it seeks there. The line itself is laid out from the
     // ungrown `hit` below, so it stays where it was as the target grows.
@@ -1682,6 +1732,11 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
     if frac > 0.0 {
         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, thick)), thick / 2.0, fill);
+        if focus > 0.02 {
+            let thumb = pos2(bar.left() + bar.width() * frac, bar.center().y);
+            ui.painter().circle_filled(thumb, 6.5 * focus, Color32::from_white_alpha((245.0 * focus) as u8));
+            ui.painter().circle_stroke(thumb, 6.5 * focus, egui::Stroke::new(1.0, Color32::from_black_alpha((50.0 * focus) as u8)));
+        }
     }
     let at = |p: egui::Pos2| (((p.x - x0) / w.max(1.0)).clamp(0.0, 1.0) * total).max(0.0);
     let tc = theme::with_alpha(Color32::WHITE, 0.62);
@@ -1722,7 +1777,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
 
     // Transport: the reference's row — shuffle, previous, play, next, repeat — 52 tall,
     // no wider than 315, its buttons 36/48/56/48/36 with icons of 30/40/48/40/30.
-    let ty = info_y + 99.0 + 26.0;
+    let ty = panel.top() + 129.0;
     let row_w = w.min(315.0);
     let sizes = [36.0f32, 48.0, 56.0, 48.0, 36.0];
     let icons = [30.0f32, 40.0, 48.0, 40.0, 30.0];
@@ -1811,7 +1866,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         let a = (1.0 - ((now - since - 3.0) / 1.0) as f32).clamp(0.0, 1.0);
         if a > 0.0 {
             let c = theme::with_alpha(theme::text_dim(), a * 0.8);
-            text_at(ui, pos2(x0, ty + 40.0), tr!("player-no-lyrics"), theme::regular(14.0), c, w);
+            text_at(ui, pos2(x0, panel.bottom() + 10.0), tr!("player-no-lyrics"), theme::regular(14.0), c, w);
             // Frames only for the fade-out.
             let wait = (since + 3.0 - now).max(0.0);
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(if wait > 0.0 { wait } else { 0.033 }));
@@ -1898,7 +1953,15 @@ fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> f32 
     a
 }
 
+pub(super) fn lyrics_drawer_body(app: &mut App, ui: &mut Ui, rect: Rect, now: f64) {
+    lyrics_panel_scaled(app, ui, rect, now, false, 0.62);
+}
+
 fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool) {
+    lyrics_panel_scaled(app, ui, rect, now, centered, 1.0);
+}
+
+fn lyrics_panel_scaled(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool, scale_mul: f32) {
     // Lent out for the frame rather than cloned (the drawing needs `app` mutably).
     let Some((id, set)) = app.lyrics.take() else {
         ui.add_space(rect.height() * 0.35);
@@ -1919,7 +1982,7 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         if lyrics.sync == Sync::None {
             plain_lyrics(app, ui, panel, &id, lyrics);
         } else {
-            synced(app, ui, panel, &id, lyrics, now, centered);
+            synced(app, ui, panel, &id, lyrics, now, centered, scale_mul);
         }
     } else {
         ui.add_space(rect.height() * 0.4);
@@ -2003,7 +2066,7 @@ pub(super) fn hash_roman(roman: &[Option<karaoke::Roman<'_>>], h: &mut impl std:
     }
 }
 
-fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool) {
+fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool, scale_mul: f32) {
     // Settings › Appearance › Lyrics renderer: the picked look's lyrics with the blur
     // and glow off, built once per look and kept on the App — the karaoke view caches
     // its layout by the style's address, so a fresh copy each frame would relayout
@@ -2099,7 +2162,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         }
     };
     let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
-    let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false };
+    let own = karaoke::Own { scale: app.lyric_prefs.text_scale * scale_mul, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false };
     let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
@@ -2134,8 +2197,11 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         let resp = named(resp, "Resume Autoscroll").on_hover_cursor(egui::CursorIcon::PointingHand);
         let hover = theme::anim_bool(ui.ctx(), "lyr-resume-h", resp.hovered() && out.user_scrolling, 0.25);
         let p = ui.painter().with_clip_rect(rect.expand2(vec2(0.0, 4.0)));
-        p.rect_filled(r, 10.0, theme::with_alpha(Color32::WHITE, 0.10 * shown));
-        p.rect_stroke(r, 10.0, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.2 * shown)), egui::StrokeKind::Inside);
+        let rad = r.height() / 2.0;
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        rui.multiply_opacity(shown);
+        super::glass::paint(&rui, r, &super::glass::Material::clear(accent, rad));
+        p.rect_stroke(r, rad, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, (0.24 + 0.16 * hover) * shown)), egui::StrokeKind::Inside);
         let at = r.center() - g.size() / 2.0;
         if hover > 0.0
             && let Some((tex, glow_rect, uv)) = app.lyric_view.text_glow(ui.ctx(), g.clone(), at, 15.0)
@@ -2251,6 +2317,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         }
     } else {
         ui.painter().circle_filled(rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
+        ui.painter().circle_stroke(rect.center(), 17.0, egui::Stroke::new(1.0, Color32::from_white_alpha((30.0 + 28.0 * h) as u8)));
     }
     let (gap, dot) = if compact { (5.0, 1.5) } else { (6.0, 1.9) };
     for dx in [-gap, 0.0, gap] {

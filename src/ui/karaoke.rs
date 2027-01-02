@@ -2296,7 +2296,7 @@ impl Xf {
 /// dimmed by its own height, so the fade is smooth and reaches zero exactly at the edge
 /// (per-vertex alpha alone interpolates across a glyph and leaves a visible cut).
 fn fade_edges(ctx: &egui::Context, layer: egui::LayerId, from: ShapeIdx, rect: Rect, size: f32) {
-    let zone = (size * 1.6).min(rect.height() * 0.15).max(1.0);
+    let zone = (size * 2.2).min(rect.height() * 0.22).max(1.0);
     let edge = EdgeFade { rect, zone };
     ctx.graphics_mut(|g| {
         let list = g.entry(layer);
