@@ -583,6 +583,8 @@ pub struct Mini {
     lyrics: bool,
     /// Use Now playing's translations in the pill and card.
     pub translation: bool,
+    /// Show the next line below the current one when both fit.
+    pub next_line: bool,
     /// In lyrics mode, the card's top bar and player controls hide until it's pointed at.
     pub lyrics_autohide: bool,
     /// A two-finger swipe over it moves it to a screen corner, instead of scrolling.
@@ -712,6 +714,7 @@ impl Mini {
             pinned: get("mini_pinned").map_or(PINNED_BY_DEFAULT, |v| v == "1"),
             lyrics: get("mini_lyrics").is_some_and(|v| v == "1"),
             translation: get("mini_translation").is_some_and(|v| v == "1"),
+            next_line: get("mini_next_line").is_some_and(|v| v == "1"),
             lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
             swipe_to_corner: get("mini_swipe_to_corner").is_some_and(|v| v == "1"),
             transparent_lyrics: get("mini_transparent_lyrics").is_some_and(|v| v == "1"),
@@ -938,6 +941,7 @@ impl Mini {
         storage.set_string("mini_all_spaces", if self.all_spaces { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics", if self.lyrics { "1" } else { "0" }.into());
         storage.set_string("mini_translation", if self.translation { "1" } else { "0" }.into());
+        storage.set_string("mini_next_line", if self.next_line { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics_autohide", if self.lyrics_autohide { "1" } else { "0" }.into());
         storage.set_string("mini_swipe_to_corner", if self.swipe_to_corner { "1" } else { "0" }.into());
         storage.set_string("mini_transparent_lyrics", if self.transparent_lyrics { "1" } else { "0" }.into());
@@ -1045,6 +1049,15 @@ impl Mini {
         } else {
             self.place = Some(p);
         }
+    }
+
+    /// While macOS leaves the other app in front, a click can't be the reason
+    /// focus came back. It shouldn't keep the window small on the next Cmd+Tab.
+    pub(super) fn clicks_activate(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.full_prevents_activation.is_none();
+        #[cfg(not(target_os = "macos"))]
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -1856,7 +1869,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             let lpos = pos2(cx - 88.0, cy);
             let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with("mini-like"), Sense::click());
             let name = if liked { tr!("ui-unlike") } else { tr!("ui-like") };
-            let lresp = named(lresp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
             let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
             let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
             // A liked song keeps a soft disc behind its star, as the player bar's does.
@@ -1868,6 +1881,8 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             let tint = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), app.accent_color(), pop);
             // Held, the star drains and the like goes only once the hold is done (see `ratings`).
             let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
+            // The count's tooltip carries the like action as its fallback, as the player bar's does.
+            super::ratings::likes_tip(&lresp, &t.id, Some(name), gesture.hint);
             glyphs::draw(ui, lpos, size, glyphs::STAR, tint);
             if pop > 0.0 {
                 glyphs::draw(ui, lpos, size, glyphs::STAR_FILLED, theme::with_alpha(app.accent_color(), pop * (1.0 - gesture.progress)));
@@ -2131,21 +2146,23 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
             let alpha = (app.mini.cover_opacity / 100.0).clamp(0.0, 1.0) * fade;
             let blur = (app.mini.cover_blur / 10.0).clamp(0.0, 1.0);
             if alpha > 0.001 {
-                let mut art = ui.new_child(egui::UiBuilder::new().max_rect(card));
+                let mut art = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                 art.set_clip_rect(rect.intersect(ui.clip_rect()));
+                let tint = if theme::light() { Color32::from_gray(224) } else { Color32::from_gray(140) };
                 if let Some((_, tex)) = &app.mini.cover_tex {
-                    // The 64×64 backdrop art, cropped to the card's shape like the cover.
-                    let aspect = card.width() / card.height().max(1.0);
+                    // The 64×64 backdrop art, cropped to the card's shape like the cover —
+                    // dimmed like the sharp one, so the card doesn't brighten for a
+                    // moment when the song changes.
+                    let aspect = rect.width() / rect.height().max(1.0);
                     let size = if aspect >= 1.0 { vec2(1.0, 1.0 / aspect) } else { vec2(aspect, 1.0) };
                     let uv = Rect::from_center_size(pos2(0.5, 0.5), size);
-                    egui::Image::from_texture(tex).uv(uv).tint(Color32::WHITE.gamma_multiply(bg_alpha)).paint_at(&art, card);
+                    egui::Image::from_texture(tex).uv(uv).corner_radius(radius).tint(tint.gamma_multiply(bg_alpha)).paint_at(&art, rect);
                 }
                 // The sharp cover over it: at blur 0 it covers the blurred layer whole;
                 // higher indices let more of the blur through.
                 let sharp = if app.mini.cover_tex.is_some() { 1.0 - blur } else { 1.0 };
                 if sharp > 0.001 {
-                    let tint = if theme::light() { Color32::from_gray(224) } else { Color32::from_gray(140) };
-                    widgets::paint_song_cover_fill(&art, card, t, tint.gamma_multiply(sharp * bg_alpha));
+                    widgets::paint_song_cover_fill_rounded(&art, rect, radius, t, tint.gamma_multiply(sharp * bg_alpha));
                 }
                 let scrim = if theme::light() { theme::with_alpha(Color32::WHITE, 0.5) } else { theme::shade(0.3) };
                 ui.painter().rect_filled(rect, radius, scrim.gamma_multiply(bg_alpha));
@@ -2397,6 +2414,9 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
             _ => 16.0,
         };
         icon_at(ui, center, glyph, gsize, color.gamma_multiply(reveal));
+        if active_lyrics {
+            ui.painter().circle_filled(center + vec2(0.0, 12.5), 2.0, color.gamma_multiply(reveal));
+        }
         if resp.clicked() {
             match key {
                 "prev" if enabled => app.prev(),
@@ -2520,7 +2540,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     // line (#769) — and, with translation on, it replaces it line by line.
     let extras = app.lyrics_extras.clone();
     let translate = mini_translates(app, lyrics);
-    let (mut roman, trans) = super::nowplaying::decorations(app.show_roman, translate, &app.lyric_prefs.target, extras.as_deref(), id, lyrics);
+    let (mut roman, trans) = super::nowplaying::decorations(app.romanize_lyrics(lyrics), translate, app.lyric_prefs.target_for(lyrics.language.as_deref()), extras.as_deref(), id, lyrics);
     if translate {
         pill_lines(&mut roman, &trans);
     }
@@ -2542,7 +2562,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         app.mini.pill_lyric_view.reset();
         app.mini.pill_lyric_h = 0.0;
     }
-    let target_h = if app.mini.pill_lyric_h > 0.0 { (app.mini.pill_lyric_h + 12.0).min(area.height()) } else { area.height() };
+    let target_h = if app.mini.pill_lyric_h > 0.0 { app.mini.pill_lyric_h.min(area.height()) } else { area.height() };
     let band_h = ui.ctx().animate_value_with_time(egui::Id::unique(("pill-lyric-band", key)), target_h, 0.2);
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -2566,12 +2586,16 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
             weight: None,
             size: Some(13.0),
             anchor: Some(0.5),
-            padding: Some(0.0),
+            // The pill's own padding, part of the height measured for the band — none with
+            // the next line previewed, for which there is no room.
+            padding: Some(if app.mini.next_line { 0.0 } else { 6.0 }),
             // Light mode gets black ink instead of a dark backdrop behind Lucid's white.
             ink: theme::light().then_some(Color32::BLACK),
             follow: true,
             active_row: true,
+            next_line: app.mini.next_line,
             shadow: false,
+            top_start: false,
         },
         glow_boost: 0.0,
         light: false,
@@ -2641,9 +2665,9 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let off = app.lyric_prefs.offset(&id, provider, is_word_sync);
     let t = pos - off;
     let extras = app.lyrics_extras.clone();
-    let show_roman = app.show_roman;
+    let show_roman = app.romanize_lyrics(lyrics);
     let show_trans = mini_translates(app, lyrics);
-    let target_lang = app.lyric_prefs.target.clone();
+    let target_lang = app.lyric_prefs.target_for(lyrics.language.as_deref()).to_owned();
     // Unison's credit gets its turn before a crossfade can take the song away.
     let t = credit_due(app, lyrics, t, off).map_or(t, |end| t.max(end + 0.05));
     let (roman, trans) = super::nowplaying::decorations(show_roman, show_trans, &target_lang, extras.as_deref(), &id, lyrics);
@@ -2661,10 +2685,11 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     // With the chrome showing, the band is only the line being sung: the next line rolls
     // through during the transition, but at rest only the active line is in the card. With
     // the chrome hidden, the band opens to the whole card and the neighbours show, fading
-    // toward its edges like the normal player.
+    // toward its edges like the normal player — unless the next line is previewed, when the
+    // band stays around the pair instead.
     let target_h = if app.mini.lyric_h > 0.0 { (app.mini.lyric_h + 12.0).min(area.height()) } else { 96.0_f32.min(area.height()) };
     let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", song_key)), target_h, 0.2);
-    let band_h = egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0));
+    let band_h = if app.mini.next_line { one_h } else { egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0)) };
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     line_ui.set_clip_rect(band.intersect(area));
@@ -2692,7 +2717,9 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
             ink: (!transparent && theme::light()).then_some(Color32::BLACK),
             follow: false,
             active_row: false,
+            next_line: app.mini.next_line,
             shadow: transparent,
+            top_start: false,
         },
         glow_boost: if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 },
         light: false,
@@ -2998,6 +3025,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         let name = if liked { tr!("ui-unlike") } else { tr!("ui-like") };
         let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
         let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
+        super::ratings::likes_tip(&lresp, &t.id, None, gesture.hint);
         let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
         let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
         // A liked song keeps a soft disc behind its star, as the player bar's does.
@@ -4010,6 +4038,8 @@ mod tests {
         let m = Mini::load(|_| None);
         assert!(m.lyrics_autohide && !m.transparent_lyrics && m.cover_bg && !m.pill_extended);
         assert!(!m.translation);
+        assert!(!m.next_line);
+        assert!(Mini::load(|k| (k == "mini_next_line").then(|| "1".to_owned())).next_line);
         assert!(Mini::load(|k| (k == "mini_translation").then(|| "1".to_owned())).translation);
         #[cfg(any(target_os = "macos", windows))]
         {

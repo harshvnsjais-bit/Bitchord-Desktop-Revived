@@ -147,6 +147,8 @@ struct Cfg {
     active_scale: f32,
     padding: f32,
     target_ratio: f32,
+    /// Start early lines at the top of the panel instead of padding down to the anchor.
+    top_start: bool,
     centered: bool,
     fill: Fill,
     /// Only the row being sung can light, filling word by word (the mini player).
@@ -279,6 +281,7 @@ impl Cfg {
             active_scale: s.active_scale.max(1.0),
             padding: own.padding.unwrap_or(rem * 2.0 * (s.line_gap / 0.6).clamp(0.2, 3.0)),
             target_ratio: own.anchor.unwrap_or(s.anchor).clamp(0.1, 0.7),
+            top_start: own.top_start,
             centered,
             fill: s.fill,
             active_row: own.active_row,
@@ -918,6 +921,12 @@ pub struct View {
     last_scroll: Vec<usize>,
     /// The line taller than the view being sung, and its row: the view pages down with it.
     page: Option<(usize, i32)>,
+    /// The upcoming line, if the mini player has room to preview it.
+    preview: Option<usize>,
+    /// First and last of the lines the mini player's next-line view shows, with their
+    /// height: it alone can grow (a translation landing on the preview), and the view
+    /// re-centres on that as it would on a new pair.
+    shown: Option<(usize, usize, f32)>,
     last_t: f64,
     last_wall: f64,
     user_until: f64,
@@ -970,6 +979,7 @@ struct CfgKey {
     ink: Option<Color32>,
     active_row: bool,
     shadow: bool,
+    top_start: bool,
     centered: bool,
     soft: bool,
 }
@@ -1023,13 +1033,18 @@ pub struct Own {
     pub follow: bool,
     /// Light only the row being sung, with its words filling as they are sung.
     pub active_row: bool,
+    /// Show the next line below the one being sung when the view has room.
+    pub next_line: bool,
     /// Paint a soft dark shadow behind the glyphs for legibility on a transparent window.
     pub shadow: bool,
+    /// Start the first lines at the top edge instead of padding down to the anchor, then
+    /// smoothly scroll once the active line reaches the anchor (e.g. middle).
+    pub top_start: bool,
 }
 
 impl Default for Own {
     fn default() -> Self {
-        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false }
+        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, next_line: false, shadow: false, top_start: false }
     }
 }
 
@@ -1039,7 +1054,7 @@ pub struct Out {
     pub animating: bool,
     /// The reader scrolled away; a "resume" control can bring the view back.
     pub user_scrolling: bool,
-    /// The line being sung's block height, for a one-line mini viewport.
+    /// Height of the lines being sung and any next-line preview in the mini player.
     pub active_h: f32,
     /// Something was copied from a line's right-click menu.
     pub copied: Option<Copied>,
@@ -1117,6 +1132,7 @@ impl View {
             ink: f.own.ink,
             active_row: f.own.active_row,
             shadow: f.own.shadow,
+            top_start: f.own.top_start,
             centered: f.centered,
             soft: f.soft,
         };
@@ -1150,7 +1166,8 @@ impl View {
         let line_h = cfg.size * 1.333;
         // The pill shows a line whole when it fits with the margin its clip band keeps
         // (`pill_lyrics`) clear of the edge fade; a taller one pages through it row by row.
-        let fits = |h: f32| f.own.follow && h + 12.0 <= rect.height();
+        // The line's own padding is part of the height measured for it, so it counts here.
+        let fits = |h: f32| f.own.follow && h + (12.0 - cfg.padding * 2.0).max(0.0) <= rect.height();
 
         // Clock: the extension shows lyrics this far ahead of the media time.
         let t = f.t + if richsync { RICHSYNC_OFFSET } else { LINE_OFFSET };
@@ -1187,7 +1204,7 @@ impl View {
             if st.selected && t >= b.start {
                 // The pill shows a line that fits it whole; a taller one's window shows
                 // the row being sung, and it scrolls through row by row.
-                active_h = if f.own.follow && !fits(b.height) { b.height.min(line_h) } else { b.height };
+                active_h = if f.own.follow && !fits(b.height) { b.height.min(line_h + cfg.padding * 2.0) } else { b.height };
             }
         }
 
@@ -1207,7 +1224,7 @@ impl View {
             self.soft_h = 0.0;
         }
         let compact = f.soft || f.own.follow;
-        let scroll_time = if compact { t } else { t + SCROLL_OFFSET };
+        let scroll_time = if compact || f.own.next_line { t } else { t + SCROLL_OFFSET };
         let user = f.now < self.user_until;
         let mut active = std::mem::take(&mut self.active_scratch);
         active.clear();
@@ -1240,8 +1257,9 @@ impl View {
             new_lyric = true;
         }
         // How far down its line the singing is: the latest sung word's row, or for a
-        // line-synced line, as far as its time has gone.
-        let row_y = |i: usize| -> Option<f32> {
+        // line-synced line, as far as its time has gone. `pad` is the padding above and
+        // below the text, left out of that mapping and put back as the row's own top.
+        let row_y = |i: usize, pad: f32| -> Option<f32> {
             let b = &layout.blocks[i];
             if scroll_time < b.start {
                 return None;
@@ -1256,7 +1274,9 @@ impl View {
                         .max_by(f32::total_cmp)
                         .unwrap_or(cfg.padding);
                     let progress = ((scroll_time - b.start) / b.dur.max(0.001)).clamp(0.0, 1.0) as f32;
-                    (b.height * progress).min(last_row)
+                    let text_h = (b.height - pad * 2.0).max(0.0);
+                    let last = if pad > 0.0 { (last_row - pad).max(0.0) } else { last_row };
+                    pad + (text_h * progress).min(last)
                 }
                 Some(first) if compact => timed_row(&b.words, scroll_time).unwrap_or(first.pos.y),
                 Some(_) => timed.filter(|w| w.start <= scroll_time).map(|w| w.pos.y).fold(0.0, f32::max),
@@ -1266,7 +1286,7 @@ impl View {
         // pages down with the singing.
         let sung_y = |i: usize| -> Option<f32> {
             let b = &layout.blocks[i];
-            if b.height <= view_h { None } else { row_y(i) }
+            if b.height <= view_h { None } else { row_y(i, 0.0) }
         };
         // A one-line window follows the sung row so the active part stays in the middle;
         // the bigger views keep the whole line centred.
@@ -1275,31 +1295,62 @@ impl View {
         // The pill's window moves on to a row once it is lit, not ahead of the highlight,
         // so the row still being sung isn't scrolled out of it. A line that fits the
         // pill whole (two rows, say) stays whole instead, with no row half cut off.
-        let follow_y = |i: usize| if fits(layout.blocks[i].height) { 0.0 } else { row_y(i).unwrap_or(0.0) };
+        let follow_y = |i: usize| if fits(layout.blocks[i].height) { 0.0 } else { row_y(i, cfg.padding).unwrap_or(cfg.padding) };
         let card_line = if f.soft && !credits_focused { compact_line } else { None };
         let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
         let row_top = |i, y, offset| pos(i) + y + line_h * 0.5 - offset;
-        let row_page = |i: usize, y: f32| {
+        let row_page = |i: usize, y: f32, pad: f32| {
             let row = if compact && let Some(first) = timed_words(&layout.blocks[i].words).next() {
                 ((y - first.pos.y) / line_h).round()
             } else {
-                y / line_h
+                // Counted from the text's top, a hair early: with the padding taken off
+                // again, a row's own top can round to just above it.
+                (y - pad * 0.9999) / line_h
             };
             (i, row as i32)
         };
         let page = if let Some(i) = follow_line {
-            Some(row_page(i, follow_y(i)))
+            Some(row_page(i, follow_y(i), cfg.padding))
         } else if let Some(i) = card_line {
             // A fitting block is a single page. Track it too so a line seen during
             // the lead-in is still centered when its singing actually starts.
-            Some(sung_y(i).map_or((i, -1), |y| row_page(i, y)))
+            Some(sung_y(i).map_or((i, -1), |y| row_page(i, y, 0.0)))
         } else {
-            active.last().and_then(|&i| sung_y(i).map(|y| row_page(i, y)))
+            active.last().and_then(|&i| sung_y(i).map(|y| row_page(i, y, 0.0)))
         };
         if page != self.page {
             self.page = page;
             new_lyric |= page.is_some() || f.soft;
         }
+        // Measure the rendered lines, including wrapped rows, romanization and translation.
+        // What is being sung gets priority over the next line whenever they would clip.
+        let shown = if f.own.next_line && !user && !credits_focused {
+            compact_line.and_then(|i| {
+                let current = &layout.blocks[i];
+                // An earlier line sung on over this one stays in the card, unless it's as good
+                // as done. The pill follows the latest line alone.
+                let sung_on = |j: &usize| {
+                    let b = &layout.blocks[*j];
+                    !f.own.follow && active.contains(j) && !b.instrumental && b.start + b.dur - current.start > ENDING_THRESHOLD
+                };
+                let first = (0..i).find(sung_on).unwrap_or(i);
+                let next = layout.blocks.get(i + 1).is_some_and(|n| n.line.is_some() && !current.instrumental && !n.instrumental && n.start > t);
+                let last = if next { i + 1 } else { i };
+                // Everything, else as many of the sung lines as fit, else the latest and the next.
+                let sung = (first..i).filter(sung_on).map(|a| (a, i));
+                std::iter::once((first, last)).chain(sung).chain([(i, last)]).filter(|(a, b)| a < b).find_map(|(a, b)| {
+                    let height = layout.blocks[a..=b].iter().map(|b| b.height).sum::<f32>();
+                    (height + 12.0 <= view_h).then_some((a, b, height, (b > i).then_some(b)))
+                })
+            })
+        } else {
+            None
+        };
+        self.preview = shown.and_then(|(.., next)| next);
+        // The card can gain or lose room as its controls slide away mid-line.
+        let lines = shown.map(|(a, b, height, _)| (a, b, height));
+        new_lyric |= self.shown != lines;
+        self.shown = lines;
         let max_scroll = (layout.content_h - view_h).max(0.0);
         // The mini player gives the renderer just the line being sung: put it exactly in
         // the middle, whatever anchor the theme uses for its multi-line view.
@@ -1307,7 +1358,8 @@ impl View {
         if single {
             let b = &layout.blocks[0];
             let centre = layout.pad_top + b.top + b.height / 2.0;
-            self.scroll_top = match (f.own.follow, row_y(0)) {
+            // The pill's own padding is part of the mapping when it drives this.
+            self.scroll_top = match (f.own.follow, row_y(0, if f.own.follow { cfg.padding } else { 0.0 })) {
                 (_, Some(y)) if f.own.follow || b.height > view_h => row_top(0, y, view_h / 2.0),
                 _ => centre - view_h / 2.0,
             };
@@ -1348,7 +1400,9 @@ impl View {
             if credits_focused && let (Some(c), Some(ls)) = (credits, last_sung) {
                 top = (pos(c) + h(c) / 2.0 - offset).min(pos(ls));
             }
-            let top = if let Some(i) = follow_line {
+            let top = if let Some((first, _, height, _)) = shown {
+                pos(first) + (height - view_h) / 2.0
+            } else if let Some(i) = follow_line {
                 // The pill: keep a line that fits in the middle whole, and a taller one's
                 // row being sung in the middle as the line rolls on.
                 if fits(h(i)) { pos(i) + h(i) / 2.0 - offset } else { row_top(i, follow_y(i), offset) }
@@ -1356,8 +1410,8 @@ impl View {
                 // The mini player opens its band to the credits once the song is sung: centre them.
                 pos(c) + h(c) / 2.0 - offset
             } else if let Some(i) = card_line.filter(|&i| h(i) > view_h) {
-                row_top(i, row_y(i).unwrap_or(0.0), offset)
-            } else if f.soft || f.own.anchor.is_some() {
+                row_top(i, row_y(i, 0.0).unwrap_or(0.0), offset)
+            } else if f.soft || (f.own.anchor.is_some() && !f.own.top_start) {
                 // The mini player: centre the line being sung even when it is the first or
                 // last one, where the normal view stops at the lyrics' edge.
                 centre - offset
@@ -1517,7 +1571,15 @@ impl View {
             // Whole-line opacity and blur. A theme that styles lines by state (its CSS
             // `.blyrics--active` rules) gets those values and their transitions; the
             // others get the preset's approximations.
-            let (dim, opacity, blur) = if cfg.soft {
+            // With the next line previewed, keep a clear hierarchy: sung words (1.0) >
+            // unsung words on the current line >= 0.45 > the previewed line.
+            let active_unsung = if f.own.next_line { cfg.inactive_alpha.max(0.45) } else { cfg.inactive_alpha };
+            let (dim, opacity, blur) = if self.preview == Some(i) {
+                // The previewed next line: dimmer as a whole than the current line's
+                // unsung words, and its words aren't dimmed again — that would nearly
+                // hide them on some themes.
+                (1.0, (active_unsung * 0.55).clamp(0.20, 0.38), 0.0)
+            } else if cfg.soft {
                 // The mini player's neighbors: readable, but softly out of focus. The
                 // active line is untouched.
                 let rel = active_line.map_or(1, |a| i as isize - a as isize);
@@ -1585,7 +1647,7 @@ impl View {
                 let upcoming = (cfg.upcoming_alpha - dist.min(6.0) * cfg.falloff).max(cfg.min_alpha.min(cfg.upcoming_alpha));
                 let reveal = theme::anim_bool(&ctx, "lyr-reveal", user, 0.3);
                 let dim = if sung_now {
-                    cfg.inactive_alpha
+                    active_unsung
                 } else if past {
                     lerp(cfg.past_alpha.unwrap_or(upcoming), upcoming, reveal)
                 } else {
@@ -1772,6 +1834,7 @@ impl View {
         }
         self.menu_open = menu_open;
         self.active_scratch = active;
+        let active_h = shown.map_or(active_h, |(_, _, height, _)| height);
         Out { seek, animating, user_scrolling: user, active_h, copied }
     }
 
@@ -1835,7 +1898,7 @@ impl View {
         let view_h = rect.height();
         // `computeScrollPadding`
         let first_h = blocks.first().map_or(0.0, |b| b.height);
-        let pad_top = (view_h * cfg.target_ratio - first_h / 2.0).max(0.0);
+        let pad_top = if cfg.top_start { 12.0 } else { (view_h * cfg.target_ratio - first_h / 2.0).max(0.0) };
         let last_centre = blocks.iter().rev().find(|b| b.line.is_some()).map(|b| b.top + b.height / 2.0);
         let last_h = blocks.iter().rev().find(|b| b.line.is_some()).map_or(0.0, |b| b.height);
         let content = y;
@@ -3612,8 +3675,14 @@ mod tests {
             Line { start: 2000, dur: 800, text: "hello".into(), parts: vec![part(2000, "hello")], ..Default::default() },
         ];
         let lyrics = Lyrics { lines, sync: Sync::Word, provider: Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
-        let extras = crate::translate::Extras { roman: vec![None, Some("ai tai".into()), Some("hello".into())], trans: vec![], lines_hash: 0 };
-        let extras = ("v".to_owned(), Provider::BLyricsRich.key().to_owned(), "en".to_owned(), extras);
+        let extras = crate::translate::Extras { roman: vec![None, Some("ai tai".into()), Some("hello".into())], trans: vec![], detected_lang: None, lines_hash: 0 };
+        let extras = super::super::LyricsExtras {
+            video_id: "v".to_owned(),
+            source: Provider::BLyricsRich.key().to_owned(),
+            asked_target: "en".to_owned(),
+            target: "en".to_owned(),
+            extras,
+        };
         let (roman, _) = super::super::nowplaying::decorations(true, false, "en", Some(&extras), "v", &lyrics);
         let displayed = |i: usize, only| main_line(&lyrics.lines[i], roman[i], only);
         assert!(displayed(0, false).is_none());
@@ -4049,7 +4118,8 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(245.0, 54.0));
         let line_h = 13.0 * 1.333;
         // Frames at song times `ts`: the sung line's height and the scroll at each.
-        let run = |lyrics: &Lyrics, ts: &[f64]| {
+        let run_with_preview = |lyrics: &Lyrics, ts: &[f64], next_line: bool| {
+            let own = Own { next_line, ..own };
             let mut view = View::default();
             let mut now = 100.0;
             ts.iter()
@@ -4067,7 +4137,17 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let run = |lyrics: &Lyrics, ts: &[f64]| run_with_preview(lyrics, ts, false);
         let lyr = |n: i32| Lyrics { lines: vec![line(1000, n)], sync: Sync::Word, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+        let mut pair = lyr(1);
+        pair.lines.push(line(3000, 1));
+        let seen = run_with_preview(&pair, &[1.05, 3.05], true);
+        assert!((seen[0].0 - 2.0 * line_h).abs() < 0.5);
+        assert!((seen[1].0 - line_h).abs() < 0.5);
+        assert!(seen[1].1 > seen[0].1);
+        assert!((run(&pair, &[1.05])[0].0 - line_h).abs() < 0.5);
+        pair.lines[1] = line(3000, 40);
+        assert!((run_with_preview(&pair, &[1.05], true)[0].0 - line_h).abs() < 0.5);
         // The fewest words that wrap onto a second row with the fonts loaded: how many fit a
         // row depends on them, so it's found rather than assumed.
         let two_n = (2..40).find(|&n| run(&lyr(n), &[1.05])[0].0 > line_h * 1.5).expect("the pill never showed a two-row line whole");
@@ -4089,6 +4169,116 @@ mod tests {
         let seen = run(&long, &[1.05, 12.5]);
         assert!((seen[0].0 - line_h).abs() < 0.5, "a tall line should show a row at a time: {}", seen[0].0);
         assert!(seen[1].1 > seen[0].1 + line_h, "a tall line didn't roll on: {} → {}", seen[0].1, seen[1].1);
+    }
+
+    /// The pill's line padding moves nothing it scrolls through: a line too tall for it turns
+    /// to the same row at the same time as without, with the row being sung in the middle.
+    #[test]
+    fn the_pill_centers_the_sung_row_of_a_padded_tall_line() {
+        let ctx = shot_ctx();
+        let style: &'static LyricStyle = Box::leak(Box::new(LyricStyle::default()));
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(245.0, 54.0));
+        let line_h = 13.0 * 1.333;
+        // Frames from just before a line of `n` words 0.3 s apart, starting at 1 s, to its end:
+        // its rows, each word's, and at each frame the height shown and the middle of the view,
+        // from the top of the line's text.
+        let run = |n: i32, sync: Sync, padding: f32| {
+            let words: Vec<Part> = (0..n).map(|k| Part { start: 1000 + k * 300, dur: 280, text: format!("word{k} "), bg: false }).collect();
+            let text = words.iter().map(|p| p.text.as_str()).collect::<String>().trim_end().to_owned();
+            let parts = if sync == Sync::Word { words } else { vec![] };
+            let lyrics = Lyrics { lines: vec![Line { start: 1000, dur: n * 300, text, parts, ..Default::default() }], sync, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+            let own = Own { size: Some(13.0), anchor: Some(0.5), padding: Some(padding), follow: true, active_row: true, next_line: false, ..Own::default() };
+            // The view runs this far ahead of the song.
+            let ahead = if sync == Sync::Word { RICHSYNC_OFFSET } else { LINE_OFFSET };
+            let mut view = View::default();
+            let seen: Vec<(f64, f32, f32)> = (0..n * 18 + 30)
+                .map(|k| {
+                    let t = 0.5 + (k as f64 + 0.5) / 60.0;
+                    let input = egui::RawInput { time: Some(100.0 + t), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                    let mut active_h = 0.0;
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let f = Frame { lyrics: &lyrics, key: 1, roman: vec![None], trans: vec![None], roman_only: true, t: t - ahead, playing: true, now: 100.0 + t, rect, style, accent: Color32::RED, centered: false, own, glow_boost: 0.0, light: false, soft: false, copy_menu: false };
+                        active_h = view.show(ui, f).active_h;
+                    });
+                    out.textures_delta.clear();
+                    let layout = view.layout.as_ref().unwrap();
+                    (t, active_h, view.scroll_top + rect.height() * 0.5 - layout.pad_top - layout.blocks[0].top - padding)
+                })
+                .collect();
+            let b = &view.layout.as_ref().unwrap().blocks[0];
+            // When each word starts, and its row.
+            let rows: Vec<(f64, f32)> = b.words.iter().map(|w| (w.start, ((w.pos.y - padding) / line_h).round())).collect();
+            (((b.height - padding * 2.0) / line_h).round(), rows, seen)
+        };
+        for sync in [Sync::Word, Sync::Line] {
+            let (rows, word_rows, seen) = run(40, sync, 6.0);
+            let (_, _, bare) = run(40, sync, 0.0);
+            assert!(rows >= 3.0, "{sync:?}: only {rows} rows");
+            for (&(t, h, mid), &(_, _, bare_mid)) in seen.iter().zip(&bare) {
+                assert!(t < 1.0 || (h - line_h - 12.0).abs() < 0.5, "{sync:?}: a tall line should show a row at a time: {h}");
+                // Before the line starts the view sits wherever it began; the rows the
+                // singing lands in are what the padding must not move.
+                if t < 1.0 {
+                    continue;
+                }
+                let row = if sync == Sync::Word { word_rows.iter().rfind(|w| w.0 <= t).map_or(0.0, |w| w.1) } else { ((t - 1.0) / 12.0 * rows as f64).floor().max(0.0) as f32 };
+                let want = (row + 0.5) * line_h;
+                // A word's box can sit part of a pixel off the middle of its row.
+                assert!((mid - want).abs() < 1.0, "{sync:?} at {t:.2} s: row {row} is {} px off the middle", want - mid);
+                assert!((mid - bare_mid).abs() < 0.5, "{sync:?} at {t:.2} s: {mid} with padding, {bare_mid} without");
+            }
+        }
+        // Two rows and their padding still fit: shown whole and centered from start to end.
+        let two = (2..40).find(|&n| run(n, Sync::Word, 6.0).0 == 2.0).expect("no line of two rows");
+        for sync in [Sync::Word, Sync::Line] {
+            for (t, h, mid) in run(two, sync, 6.0).2.into_iter().filter(|&(t, _, _)| t >= 1.0) {
+                assert!((h - 2.0 * line_h - 12.0).abs() < 0.5 && (mid - line_h).abs() < 0.5, "{sync:?} at {t:.2} s: {h} px shown, the middle at {mid}");
+            }
+        }
+    }
+
+    /// With the next line previewed, the mini card keeps an earlier line in view while it is
+    /// still sung over the current one, before it makes room for the next.
+    #[test]
+    fn the_next_line_preview_keeps_overlapping_lines_in_the_card() {
+        let ctx = shot_ctx();
+        let line = |start: i32, dur: i32, text: &str| Line { start, dur, text: text.into(), parts: vec![Part { start, dur, text: text.into(), bg: false }], ..Default::default() };
+        let style: &'static LyricStyle = Box::leak(Box::new(LyricStyle::default()));
+        let own = Own { size: Some(13.0), padding: Some(0.0), next_line: true, ..Own::default() };
+        // The lines shown, the previewed one, and the height asked for, at song time `t`.
+        let at = |lines: Vec<Line>, rows: f32, own: Own, t: f64| {
+            let lyrics = Lyrics { lines, sync: Sync::Word, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+            let n = lyrics.lines.len();
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, rows * 13.0 * 1.333 + 13.0));
+            let mut view = View::default();
+            let mut active_h = 0.0;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t, playing: true, now: 100.0, rect, style, accent: Color32::RED, centered: true, own, glow_boost: 0.0, light: false, soft: true, copy_menu: false };
+                active_h = view.show(ui, f).active_h;
+            });
+            out.textures_delta.clear();
+            let b = &view.layout.as_ref().unwrap().blocks;
+            if let Some((first, last, _)) = view.shown {
+                assert!((active_h - b[first..=last].iter().map(|b| b.height).sum::<f32>()).abs() < 0.5);
+            }
+            (view.shown.map(|(a, b, _)| (a, b)), view.preview)
+        };
+        let song = || vec![line(1000, 5000, "Hold on"), line(3000, 2000, "Oh oh"), line(7000, 1000, "Let go")];
+        assert_eq!(at(song(), 3.0, own, 1.5), (Some((0, 1)), Some(1)));
+        // Both are sung: both show, with the next line only where there's room.
+        assert_eq!(at(song(), 3.0, own, 3.5), (Some((0, 2)), Some(2)));
+        assert_eq!(at(song(), 2.0, own, 3.5), (Some((0, 1)), None));
+        // The earlier line is over, or was as good as over when this one began.
+        assert_eq!(at(song(), 3.0, own, 6.0), (Some((1, 2)), Some(2)));
+        let brief = vec![line(1000, 2300, "Hold on"), line(3000, 2000, "Oh oh"), line(7000, 1000, "Let go")];
+        assert_eq!(at(brief, 3.0, own, 3.05), (Some((1, 2)), Some(2)));
+        // Three at once, with room for two: the latest two, not the next line.
+        let three = vec![line(1000, 5000, "Hold on"), line(2000, 4000, "Hey hey"), line(3000, 2000, "Oh oh"), line(7000, 1000, "Let go")];
+        assert_eq!(at(three, 2.0, own, 3.5), (Some((1, 2)), None));
+        // The last two lines of a song, with nothing after them.
+        assert_eq!(at(song()[..2].to_vec(), 3.0, own, 3.5), (Some((0, 1)), None));
+        // The pill follows the latest line.
+        assert_eq!(at(song(), 3.0, Own { follow: true, ..own }, 3.5), (Some((1, 2)), Some(2)));
     }
 
     /// The app's fonts in a headless egui, for the pictures below.

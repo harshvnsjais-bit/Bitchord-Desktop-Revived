@@ -191,6 +191,10 @@ pub enum Action {
     PlayRows(Vec<queue::Entry>, usize, Option<Vec<Track>>),
     /// Start the found songs as the whole queue, even if the first is already playing.
     PlayFound(Vec<Track>),
+    /// A Shuffle button's songs: the list already shuffled, replacing the queue from its
+    /// first song — a click on the song playing pauses it, but this isn't a click on a
+    /// row, and the list mustn't be discarded for one.
+    Shuffle(Vec<Track>),
     /// A song shelf's Play all button: its visible songs in order, replacing the queue.
     PlayAll(Vec<Track>),
     PlayCollection(Target, bool),
@@ -214,8 +218,8 @@ pub enum Action {
     QueueClear,
     /// Take back what the toast up now says was done.
     Undo,
-    /// A dragged row landed: move the song from one queue place to another, if the song
-    /// `id` is still at `from` (see `Queue::move_track`).
+    /// A dragged row landed: move a queue song, the one playing included, from one place to
+    /// another, if the song `id` is still at `from` (see `Queue::move_track`).
     QueueMove { from: usize, gap: usize, id: String },
     /// A song dragged in from another list, let go at the gap between songs `gap` (see
     /// `Queue::insert_at`).
@@ -1150,6 +1154,9 @@ pub struct App {
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
+    /// The palette `track_art` wore before the covers were hidden mid-play: it comes
+    /// back when they are, while a handoff still owes its own answer.
+    hidden_art: Option<crate::art::Art>,
     /// Settings › Appearance: pages take their background and accent colours from
     /// artwork. Off (the default) nothing adapts; on, an artist, album or playlist
     /// page wears its own artwork's colours, and every other page stays as it stands.
@@ -1194,6 +1201,8 @@ pub struct App {
     time_left: bool,
     /// On a wide song list, the artists in a column of their own instead of under the title.
     artist_column: bool,
+    /// Leave every cover as the neutral tile and fetch none (see `crate::covers`).
+    hide_covers: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
     sponsorblock: bool,
     /// How songs run into each other, and how pausing, playing and skipping fade
@@ -1231,8 +1240,8 @@ pub struct App {
     /// SponsorBlock segments for a video, and when one was last skipped.
     segments: Option<(String, Vec<crate::sponsorblock::Segment>)>,
     segment_skipped: Option<std::time::Instant>,
-    /// YouTube's "Most replayed" graphs this run, by video id: `None` while one is on its
-    /// way, or when the video has none.
+    /// YouTube's "Most replayed" graphs this run, for what played and the hearts pointed at,
+    /// by video id: `None` while one is on its way, or when the video has none.
     heatmaps: HashMap<String, Option<crate::heatmap::Heatmap>>,
     /// The same videos' public like counts, from the same answers: `None` while on their
     /// way, or when they're hidden.
@@ -1287,10 +1296,17 @@ pub struct App {
     /// Settings › Appearance: no UI transition takes time — panels, hovers and the
     /// now-playing slide land at once, and a record cover doesn't spin.
     reduce_motion: bool,
+    /// Playback and animations run at the screen's refresh rate, not the paced gaps.
+    high_refresh: bool,
+    /// Settings › Appearance: scrollbars never hide (the solid kind, not floating).
+    always_show_scrollbars: bool,
     /// Whether scrolling with the trackpad pulls a page past its ends and springs it back (macOS only).
     rubber_band: bool,
     /// Settings › Appearance: the shadow and glow under the cover in Now playing.
     cover_fx: bool,
+    /// Settings › Appearance: the quality mark beside the playing song's name — in Now
+    /// playing, the player bar and the mini player — rather than in Now playing's seek row.
+    quality_badge: bool,
     /// Settings › Appearance: the theme's blur and glow on the lyrics in Now playing.
     lyric_fx: bool,
     /// Settings › Appearance: the light lyrics renderer (Sonora's) — whole words, a
@@ -1324,7 +1340,7 @@ pub struct App {
     /// Custom-lyrics saves and resets per song, so a late answer doesn't undo a newer one.
     lyric_edits: lyrics_ask::LyricEdits,
     /// Romanization/translation for one source's lines: (video ID, source key, language, extras).
-    lyrics_extras: Option<Arc<(String, String, String, crate::translate::Extras)>>,
+    lyrics_extras: Option<std::sync::Arc<LyricsExtras>>,
     /// The lyrics' decoration key with the identity it was hashed at (see `synced`).
     decorations_key: Option<(u64, u64)>,
     /// Which extras are in hand or not needed for the shown lyrics, so each is requested once.
@@ -1400,6 +1416,9 @@ pub struct App {
     /// The newest .deb version whose "update is out" dialog was shown, so it isn't
     /// re-announced on every check (the sidebar keeps saying so until it's installed).
     update_seen: Option<String>,
+    /// Update version dismissed for the rest of this session (hides the sidebar's
+    /// card and the dock's badge).
+    update_dismissed: Option<String>,
     /// Release notes dialog (update ready, or "See all notes").
     notes_dialog: Option<notes::NotesDialog>,
     /// Version whose "Updated to" card is showing, on the first launch after an update.
@@ -1441,6 +1460,10 @@ pub struct App {
     launch_at_login: bool,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
+    /// The title bar and mini player style saved for the next start. Kept here, as
+    /// Settings compares them with this run's in every frame.
+    titlebar_saved: titlebar::Choice,
+    pill_saved: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
     app_icon: &'static str,
     /// The tray icon, up from the first frame (ForkChord's tray: Open, transport,
@@ -1698,6 +1721,17 @@ pub(super) struct MixFrom {
     pub(super) released: bool,
 }
 
+/// Romanization/translation for one source's lines: which song and source they're for,
+/// the language asked for and the one actually used (the fallback, when the lyrics
+/// turned out to already be in the asked-for one), and the extras themselves.
+pub(super) struct LyricsExtras {
+    pub(super) video_id: String,
+    pub(super) source: String,
+    pub(super) asked_target: String,
+    pub(super) target: String,
+    pub(super) extras: crate::translate::Extras,
+}
+
 impl App {
     pub fn new(
         backend: Backend,
@@ -1725,6 +1759,8 @@ impl App {
         });
         let app_icon = crate::appicon::load(backend.data_dir());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
+        let titlebar_saved = titlebar::Choice::load(backend.data_dir());
+        let pill_saved = mini::pill_saved(backend.data_dir());
         // Updates reinstall the shortcuts with the chosen icon, which the installer
         // gives them now: this keeps them pointed at this exe's icon file (appicon.rs).
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
@@ -2080,6 +2116,8 @@ impl App {
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
+            titlebar_saved,
+            pill_saved,
             app_icon,
             tray: None,
             tray_registered_at: None,
@@ -2114,6 +2152,7 @@ impl App {
             update_nightly: false,
             update_announced: get("update_seen").into_iter().collect(),
             update_seen: get("update_seen"),
+            update_dismissed: None,
             notes_dialog: None,
             // First launch of a newer version than last time: show what changed.
             // YTM_WHATS_NEW=1 shows the card for this version regardless.
@@ -2142,6 +2181,7 @@ impl App {
             art_key: None,
             art_uncovered: false,
             track_art: None,
+            hidden_art: None,
             dynamic_colours: get("dynamic_colours").map_or(true, |v| v == "1"),
             dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
             page_arts: HashMap::new(),
@@ -2215,6 +2255,7 @@ impl App {
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             artist_column: artist_column(get("artist_column").as_deref()),
+            hide_covers: get("hide_covers").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             transition: crate::transition::Settings::load(&get),
             handoff: None,
@@ -2253,8 +2294,11 @@ impl App {
             spotify_canvas: get("spotify_canvas").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
+            high_refresh: get("high_refresh").is_some_and(|v| v == "1"),
+            always_show_scrollbars: get("always_show_scrollbars").is_some_and(|v| v == "1"),
             rubber_band: get("rubber_band").is_none_or(|v| v == "1"),
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
+            quality_badge: get("quality_badge").is_some_and(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
             // Older versions saved only whether the Light engine was on; without an
@@ -2343,6 +2387,8 @@ impl App {
         // Dev hooks: YTM_SMOKE="query" searches and plays the first song ("id:<videoId>[,<videoId>…]"
         // plays that video; with YTM_VIDEO, shown as a video); YTM_SEARCH
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
+        // Before the session's song comes back: its art and media cover follow the flag.
+        crate::covers::set_hidden(app.hide_covers);
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
             app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
@@ -2795,7 +2841,7 @@ impl App {
     /// canvas for the song where Apple has none. The newest frame of it, started the
     /// first time it's seen; `None` until a source has answered (or if neither has one).
     fn animated_cover(&mut self, ctx: &egui::Context, track: &crate::model::Track, max_width: u32) -> Option<widgets::MotionSprite> {
-        if !self.animated_covers || track.id.is_empty() {
+        if !self.animated_covers || crate::covers::hidden() || track.id.is_empty() {
             return None;
         }
         // Borrowed for the lookups: this runs every frame, and the id only needs
@@ -3080,6 +3126,11 @@ impl App {
     /// [`Self::page_art_request`] asks under, read by the worn selection so a cached
     /// palette wears only the cover the page shows now.
     fn page_cover(&self, id: &str) -> Option<String> {
+        // With covers hidden there's none to wear or ask for: the pages fall to the idle
+        // backdrop, and nothing is fetched for them.
+        if crate::covers::hidden() {
+            return None;
+        }
         match &self.page {
             Page::Artist(_) => self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
                 crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)
@@ -3404,6 +3455,7 @@ impl App {
                 self.lyric_light = true;
                 self.np_bg = None;
                 self.lyrics_full_rate = false;
+                self.high_refresh = false;
                 self.np_visualizer = visualizer::Style::Off;
             }
             VisualPreset::High => {
@@ -3419,6 +3471,7 @@ impl App {
                 self.lyric_light = false;
                 self.np_bg = None;
                 self.lyrics_full_rate = true;
+                self.high_refresh = true;
                 if self.np_visualizer == visualizer::Style::Off {
                     self.np_visualizer = visualizer::Style::default();
                 }
@@ -3605,12 +3658,15 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         pace::frame(ctx);
         theme::set_rubber_band(ctx, self.rubber_band);
+        if theme::set_always_show_scrollbars(self.always_show_scrollbars) {
+            theme::install_style(ctx);
+        }
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
         self.mini.release_hidden(ctx.cumulative_pass_nr());
         let now = ctx.input(|i| i.time);
         let wall = clock();
         let focused = ctx.input(|i| i.focused);
-        let pointer_over = ctx.input(|i| i.pointer.hover_pos()).is_some();
+        let pointer_over = self.mini.clicks_activate() && ctx.input(|i| i.pointer.hover_pos()).is_some();
         let lost_focus = self.was_focused && !focused;
         let refocused = focused && !self.was_focused;
         self.was_focused = focused;
@@ -3703,11 +3759,9 @@ impl eframe::App for App {
         }
         if let Some(n) = self.take_local_added() {
             self.toast(if n == 0 {
-                "No new songs in those files".to_owned()
-            } else if n == 1 {
-                "Added 1 song to Local music".to_owned()
+                tr!("toasts-local-none").to_owned()
             } else {
-                format!("Added {n} songs to Local music")
+                tr!("toasts-local-added", count = n)
             });
         }
         self.settings_file_picked(ctx, frame);
@@ -3773,13 +3827,13 @@ impl eframe::App for App {
                         self.discord_updates = Default::default();
                     }
                     self.toast(match &self.discord_link_user {
-                        Some(u) => format!("Discord account saved as {}", u.name),
-                        None => "Discord account saved".to_owned(),
+                        Some(u) => tr!("toasts-discord-saved-as", name = u.name.clone()),
+                        None => tr!("toasts-discord-saved").to_owned(),
                     });
                 }
                 integrations::LinkOutcome::Failed(e) => {
                     self.discord_link_notice = Some(e.clone());
-                    self.toast(format!("Connecting Discord failed: {e}"));
+                    self.toast(tr!("toasts-discord-failed", error = e.to_string()));
                 }
             }
         }
@@ -3935,22 +3989,29 @@ impl eframe::App for App {
         // nothing; buffering polls at 4 fps. Each egui frame re-lays-out the UI, so frame
         // rate is the main CPU cost.
         let playing = self.playing();
+        // With High refresh rate on, whatever plays runs at the screen's rate: the gaps
+        // below step aside for a minimal one, and `pace::frame` (or vsync) holds the pace.
+        let every_frame = self.high_refresh.then(|| Duration::from_millis(1));
         let np = nowplaying::open_progress(ctx, self.np_open && self.current().is_some());
         let np_transition = (self.np_open && np < 1.0) || (!self.np_open && np > 0.0);
         if np_transition {
             // The sheet's own flight, paused included: 33 ms until it lands either way.
-            pace::repaint_after(ctx, Duration::from_millis(33));
+            pace::repaint_after(ctx, every_frame.unwrap_or(Duration::from_millis(33)));
         } else if self.np_open && playing && !self.mini.busy() {
             // Blur off halves the rate — but the record's spin and a moving cover
-            // read as stutter at half of it, so they keep the full one.
+            // read as stutter at half of it, so they keep the full one. So does the
+            // background's own drift and swell; a view that stands still wears only
+            // the progress line's glide, which the browsing tier below already paces
+            // at 10 (see `shell::np_moves`).
             let spinning = !self.reduce_motion && self.cover_shape.unwrap_or(self.look().cover.shape) == crate::preset::Shape::Record;
             let clip = self.animated_covers && self.clip_leads.as_deref() == self.current_id();
-            let wait = if self.disable_blur && !self.lyrics_full_rate && !spinning && !clip {
+            let still = self.disable_blur || !shell::np_moves(self);
+            let wait = if !self.lyrics_full_rate && !spinning && !clip && still {
                 Duration::from_millis(66)
             } else {
                 Duration::from_millis(33)
             };
-            pace::repaint_after(ctx, wait);
+            pace::repaint_after(ctx, every_frame.unwrap_or(wait));
         } else if playing && !self.np_open && !self.mini.busy() && (self.lyrics_drawer_open || widgets::equalizer_shown(ctx) || shell::browse_moves(self)) {
             if self.lyrics_drawer_open {
                 pace::repaint_after(ctx, Duration::from_millis(33));
@@ -3958,12 +4019,12 @@ impl eframe::App for App {
         } else if playing && !self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self) {
             // Browsing with nothing moving but the progress line and the time: the line
             // moves a few pixels a second, about one a frame at 10 fps.
-            pace::repaint_after(ctx, Duration::from_millis(100));
+            pace::repaint_after(ctx, every_frame.unwrap_or(Duration::from_millis(100)));
         } else if playing {
             // The progress line and the time glide with the extrapolated position
             // (`position_smooth`), which needs a frame to show each step: at 4 fps it stepped.
             // A line a few pixels a second needs no more than the now-playing view's 30.
-            pace::repaint_after(ctx, Duration::from_millis(33));
+            pace::repaint_after(ctx, every_frame.unwrap_or(Duration::from_millis(33)));
         } else if self.buffering {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -4010,6 +4071,7 @@ impl eframe::App for App {
         let screen = ctx.content_rect();
 
         self.sync_ratings(&ctx, now);
+        self.sync_heart_likes(&ctx, now);
         self.sync_look();
         // Shortcuts above can open or close now playing (or move the page) after `logic`
         // synchronized: catch the colours up before the accent and background read them.
@@ -4319,6 +4381,7 @@ impl eframe::App for App {
         self.zoom = ctx.zoom_factor();
         dev_script(ctx, raw);
         if self.focus_mini_active
+            && self.mini.clicks_activate()
             && raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
         {
             self.focus_mini_interacted = true;
@@ -4613,6 +4676,7 @@ impl App {
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("artist_column", b(self.artist_column));
+        storage.set_string("hide_covers", b(self.hide_covers));
         self.transition.save(storage);
         // Not a remembered song's, when one is playing.
         let usual = self.usual_sound();
@@ -4640,8 +4704,11 @@ impl App {
             storage.set_string("visual_preset", self.visual.key().to_owned());
         }
         storage.set_string("reduce_motion", b(self.reduce_motion));
+        storage.set_string("high_refresh", b(self.high_refresh));
+        storage.set_string("always_show_scrollbars", b(self.always_show_scrollbars));
         storage.set_string("rubber_band", b(self.rubber_band));
         storage.set_string("cover_fx", b(self.cover_fx));
+        storage.set_string("quality_badge", b(self.quality_badge));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
         storage.set_string("lyric_look", self.lyric_look.clone());
@@ -4989,8 +5056,9 @@ pub fn fmt_end(pos: f32, total: f32, left: bool) -> String {
 /// A running time as one label: "0:36 / 1:27", or with `left` the time still to go of
 /// the length ("-0:51 / 1:27"), so one side runs and the other stays put either way.
 /// `msg` without the request URLs reqwest's errors name ("… for url (https://…)"), which
-/// tell a listener nothing and run a toast across the window (#361). The log keeps them.
-fn without_urls(mut msg: String) -> String {
+/// tell a listener nothing, run a toast across the window (#361), and name the song a lyrics
+/// search was for. The log leaves them out too now (see `logging::Private`).
+pub(crate) fn without_urls(mut msg: String) -> String {
     const AT: &str = " for url (";
     while let Some(start) = msg.find(AT) {
         // Up to the bracket that closes it.

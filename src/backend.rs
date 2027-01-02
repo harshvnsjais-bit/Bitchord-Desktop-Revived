@@ -138,9 +138,11 @@ pub enum Req {
     /// `AudioCmd::Preview`). Moot once `seq` isn't the audio's `preview_seq`. `whole`: the
     /// Recap's story — it plays on to the song's end.
     HookPreview { track: Track, seq: u64, whole: bool },
-    /// Romanization and translation for the lyric lines of one source. `generation` comes
-    /// back with the answer, so one about lines the lyrics no longer are is never shown.
-    LyricsExtras { video_id: String, source: String, lines: Vec<String>, lang: Option<String>, target: String, translate: bool, generation: u64 },
+    /// Romanization and translation for the lyric lines of one source. `fallback_target`:
+    /// used when the lyrics are detected to already be in `target` despite missing or
+    /// wrong provider metadata. `generation` comes back with the answer, so one about
+    /// lines the lyrics no longer are is never shown.
+    LyricsExtras { video_id: String, source: String, lines: Vec<String>, lang: Option<String>, target: String, fallback_target: Option<String>, translate: bool, generation: u64 },
     /// Process cover art for the background; `key` is echoed back. `None`: the song has
     /// no cover (answered at once, with none).
     Art { key: String, url: Option<String> },
@@ -417,6 +419,7 @@ pub struct SearchResults {
 }
 
 /// An album or playlist page.
+#[derive(Default)]
 pub struct Collection {
     pub id: String,
     pub is_album: bool,
@@ -660,7 +663,9 @@ pub enum Resp {
     /// The video's replay graph and like count. `Err`: the lookup failed (offline, say).
     Heatmap { video_id: String, info: Result<crate::heatmap::WatchInfo, String> },
     /// Romanization/translation for one source's lines, arriving after them.
-    LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras, generation: u64 },
+    /// `asked_target` is the requested target before any detected-language fallback;
+    /// `target` is the language actually used.
+    LyricsExtras { video_id: String, source: String, asked_target: String, target: String, extras: crate::translate::Extras, generation: u64 },
     /// `None`: there's no cover to take colours from (the song has none, or it couldn't
     /// be fetched). `url` is what was asked for, so a caller caching by it can tell a
     /// stale answer from a fresh one.
@@ -729,9 +734,10 @@ pub enum Resp {
     PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration>, without_premium: bool },
     /// What `generation` is playing from a hi-res source (codec, rate, depth, size).
     AudioInfo { generation: u64, info: crate::hires::Info },
-    /// Whether an upgrade for `generation` is preparing a playable copy, and when it
-    /// stops, whether one actually handed off. Only a verified, worth-swapping copy
-    /// shows it; a search that finds nothing stays silent.
+    /// Whether an upgrade for `generation` is under way, from its search until the
+    /// copy is published, and when it stops, whether one actually handed off. A
+    /// search shows it from the start while the playing copy isn't lossless yet (or
+    /// the listener asked by hand); periodic Atmos rechecks stay silent.
     UpgradingQuality { generation: u64, active: bool, upgraded: bool },
     /// The manual quality ask `ask` for `generation` finished, with its own result:
     /// whether that ask's search handed off a finer copy. Only this close may say
@@ -2644,10 +2650,11 @@ impl Backend {
                     self.hook_preview(track, seq, whole).await;
                     return Ok(None);
                 }
-                Req::LyricsExtras { video_id, source, lines, lang, target, translate, generation } => {
+                Req::LyricsExtras { video_id, source, lines, lang, target, fallback_target, translate, generation } => {
                     let key = format!("{video_id}_{source}");
-                    let Some(extras) = self.translate.extras(&key, &lines, lang.as_deref(), &target, translate).await else { return Ok(None) };
-                    Resp::LyricsExtras { video_id, source, target, extras, generation }
+                    let asked_target = target;
+                    let Some((target, extras)) = self.translate.extras(&key, &lines, lang.as_deref(), &asked_target, fallback_target.as_deref(), translate).await else { return Ok(None) };
+                    Resp::LyricsExtras { video_id, source, asked_target, target, extras, generation }
                 }
                 Req::Art { key, url } => {
                     // Kept for the answer: a page caching its colours needs to know
@@ -3564,10 +3571,11 @@ impl Backend {
         let (bare_song, main_artist) = crate::ytm::lyrics_names(t);
         // The playing video's own sources, alongside the outside ones: its captions
         // and its Lyrics tab, straight from YouTube (ForkChord's YouTubeLyrics.kt).
-        // A replay's cached copy already carries them (they're folded in below), so
-        // the two API calls are skipped.
+        // A replay's cached copy already carries them — it only does once every
+        // request answered, a partial one not being cached — so the two API calls
+        // are skipped.
         let cached = self.lyrics.cached_for(&t.id);
-        let have_ytm = cached.as_ref().is_some_and(|s| s.sources.iter().any(|l| matches!(l.provider, lyrics::Provider::YoutubeCaptions | lyrics::Provider::YoutubePlain)));
+        let have_ytm = cached.as_ref().is_some_and(|s| s.sources.iter().any(|l| matches!(l.provider, lyrics::Provider::YoutubeCaptions | lyrics::Provider::YoutubePlain | lyrics::Provider::YoutubeSynced)));
         let query = lyrics::Query {
             video_id: &t.id,
             song: &t.title,
@@ -3581,27 +3589,36 @@ impl Backend {
             main_artist: &main_artist,
         };
         let (res, caps, tab) = if have_ytm {
-            (self.lyrics.fetch(&query).await, Vec::new(), Vec::new())
+            (self.lyrics.fetch(&query).await, None, None)
         } else {
-            tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id))
+            let (res, caps, tab) = tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id, query.duration.unwrap_or(0) as i32 * 1000));
+            (res, Some(caps), Some(tab))
         };
         let set = res.unwrap_or_else(|e| {
             log::warn!("lyrics failed: {e:#}");
             std::sync::Arc::new(LyricsSet::default())
         });
-        let mut extra = caps;
-        extra.extend(tab);
+        // `None`: a replay that already carries YouTube's own sources, which only
+        // happens once every request answered. Read the answers before the lyrics
+        // take the values.
+        let answered = caps.as_ref().is_none_or(|c| c.answered) && tab.as_ref().is_none_or(|tab| tab.page && tab.timed);
+        let mut extra = caps.map(|c| c.lyrics).unwrap_or_default();
+        extra.extend(tab.map(|tab| tab.lyrics).unwrap_or_default());
         extra.retain(|l| !set.sources.iter().any(|s| s.provider == l.provider));
         let mut set = if extra.is_empty() {
             set
         } else {
             // YouTube's sources arrived after `fetch` cached the song: the grown set
-            // replaces the cached one, so replays keep them.
+            // replaces the cached one, so replays keep them — but only once every
+            // request answered, so a replay retries a failed one rather than taking
+            // a partial answer for all the video's own lyrics.
             let mut sources = set.sources.clone();
             sources.extend(extra.iter().cloned());
             sources.sort_by_key(|l| lyrics::Provider::ALL.iter().position(|p| *p == l.provider));
             let grown = std::sync::Arc::new(LyricsSet { sources });
-            self.lyrics.replace_cached(&t.id, grown.clone());
+            if answered {
+                self.lyrics.replace_cached(&t.id, grown.clone());
+            }
             grown
         };
         // Dev hook: YTM_LYRICS_FAIL=<source key>[,<key>…] makes those sources come back empty.
@@ -4279,8 +4296,8 @@ impl Backend {
             cell.get_or_try_init(|| async {
                 let found = this.look_up_song(&video, premium, clean).await?;
                 match &found {
-                    Some(s) => log::info!("song version of {} \"{}\": {} \"{}\"", video.id, video.title, s.id, s.title),
-                    None => log::info!("song version of {} \"{}\": none found", video.id, video.title),
+                    Some(s) => log::info!("song version of {}: {}", video.id, s.id),
+                    None => log::info!("song version of {}: none found", video.id),
                 }
                 anyhow::Ok(found)
             })
@@ -4632,10 +4649,14 @@ impl Backend {
             audio = tokio::task::spawn_blocking(move || crate::mp3::encode_mp3(audio)).await??;
             log::info!("download {}: converted to MP3 in {:.1?}", t.id, started.elapsed());
         }
-        let cover = match model::pick(&t.thumbs, 120).map(|u| sized(u, 1200)) {
-            Some(url) => async { self.http().get(url).send().await?.error_for_status()?.bytes().await }.await.ok().map(|b| b.to_vec()),
-            None => None,
-        };
+        let mut cover = None;
+        // A video's cover is its largest thumbnail; a song keeps its album art.
+        for url in cover_urls(&t.thumbs) {
+            cover = async { self.http().get(url).send().await?.error_for_status()?.bytes().await }.await.ok().map(|b| b.to_vec());
+            if cover.is_some() {
+                break;
+            }
+        }
         let (t, duration_ms, loudness) = (t.clone(), shared.duration_ms, shared.loudness_db);
         let id = t.id.clone();
         let path = tokio::task::spawn_blocking(move || crate::downloads::save(&t, &audio, duration_ms, loudness, cover, for_video)).await??;
@@ -5460,8 +5481,8 @@ impl Backend {
         }
         let found = ytm::searched_video(&self.api, song).await?;
         match &found {
-            Some(v) => log::info!("music video of {} \"{}\": {} \"{}\"", song.id, song.title, v.id, v.title),
-            None => log::info!("music video of {} \"{}\": none found", song.id, song.title),
+            Some(v) => log::info!("music video of {}: {}", song.id, v.id),
+            None => log::info!("music video of {}: none found", song.id),
         }
         Ok(found.map(|video| ytm::MusicVideo { video, offset_ms: 0 }))
     }
@@ -6230,24 +6251,37 @@ impl Backend {
             return false;
         }
 
-        // Only a song override (or a Windows route that prefers lossless) can
-        // replace Atmos (tier 4) with stereo.
-        let (playing_tier, playing_atmos) = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
-            .map_or((0, false), |(_, s)| (stream::upgrade_tier(s.info.as_ref()), s.info.as_ref().is_some_and(|i| i.atmos)));
-        let atmos_is_top = match mode {
-            UpgradeMode::Windows { prefer_atmos, .. } => prefer_atmos,
-            _ => true,
-        };
-        if (playing_atmos && playing_tier == 4 && !lossless && atmos_is_top) || (fallback && playing_tier > 1) {
-            return false;
-        }
-
         let started = std::time::Instant::now();
-        // Show the "Upgrading quality" indicator as soon as the upgrade search starts
-        // when the song isn't already lossless (or the listener explicitly asked).
-        // Periodic background Atmos rechecks stay quiet unless they install a copy.
-        let show_search = !recheck && (playing_tier < 2 || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
-        let mut search_progress = show_search.then(|| begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation));
+        // The playing-state snapshot and the search hold's registration share the
+        // `current` lock: publication updates `current` and releases every search
+        // hold under that same lock, so a hold can't slip in after the release and
+        // outlive the upgrade it missed.
+        let mut search_progress = {
+            let current = self.current.lock().unwrap();
+            let playing = current.as_ref().filter(|(id, _)| id == video_id);
+            // Only a song override (or a Windows route that prefers lossless) can
+            // replace Atmos (tier 4) with stereo.
+            let (playing_tier, playing_atmos, playing_lossless) = playing
+                .map_or((0, false, false), |(_, s)| {
+                    let info = s.info.as_ref();
+                    (stream::upgrade_tier(info), info.is_some_and(|i| i.atmos), info.is_some_and(|i| i.lossless()))
+                });
+            let atmos_is_top = match mode {
+                UpgradeMode::Windows { prefer_atmos, .. } => prefer_atmos,
+                _ => true,
+            };
+            if (playing_atmos && playing_tier == 4 && !lossless && atmos_is_top) || (fallback && playing_tier > 1) {
+                return false;
+            }
+            // Show the "Upgrading quality" indicator as soon as the upgrade search starts
+            // when the song isn't already lossless (or the listener explicitly asked).
+            // Periodic background Atmos rechecks stay quiet unless they install a copy.
+            // Lossless is asked of the stream itself: a lossy E-AC-3 Atmos stream ranks at
+            // the top of the ladder, yet still deserves the progress of a lossless search.
+            // A search whose stream is no longer current can't install anything: stay quiet.
+            let show_search = playing.is_some() && !recheck && (!playing_lossless || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
+            show_search.then(|| begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation, true))
+        };
         // Open each useful answer as it comes in, but keep each source's place in
         // Settings' priority order: a lower-priority copy (JioSaavn's 320 kbps AAC)
         // is held while a higher-priority source (the addons) is still looking, so
@@ -6475,7 +6509,7 @@ impl Backend {
             log::info!("{video_id}: upgrading from {:?}", source);
         }
 
-        let mut progress = begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation);
+        let mut progress = begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation, false);
         let shared = if let Some(data) = s.data {
             Shared::from_rendition(data, s.loudness_db, s.format.clone(), s.info.clone())
         } else {
@@ -6648,6 +6682,11 @@ impl Backend {
         self.end_pending_commit(pending);
         // Committed and published: the indicator's end may now say an upgrade happened.
         progress.succeed();
+        // Stop showing "Upgrading quality" the instant an upgrade lands, instead of
+        // staying lit while slower/failing search attempts finish timing out. Every
+        // search hold ends here — an overlapping automatic search's too — while an
+        // install still preparing keeps its own hold.
+        release_search_holds(&self.upgrading, &self.tx, &self.wake, generation);
         // The engine and its output demonstrably accepted a handoff: any earlier
         // refusal was transient, so the Windows route retry's refusal count
         // starts fresh rather than suppressing the next settled re-evaluation.
@@ -6928,6 +6967,9 @@ fn sample_playhead(status: &crate::audio::AudioStatus) -> (std::time::Duration, 
 struct UpgradeProgress {
     generation: u64,
     attempts: std::collections::HashSet<u64>,
+    /// The attempts that hold the indicator for their search phase only: a
+    /// publication settles them all, while an install hold stays until it ends.
+    searches: std::collections::HashSet<u64>,
     next: u64,
     upgraded: bool,
 }
@@ -6940,7 +6982,7 @@ enum UpgradeEvent {
 impl UpgradeProgress {
     /// Hold the indicator for one attempt; `Some(Show)` when it wasn't shown.
     /// A late attempt from the song before never resets the newer song's state.
-    fn begin(&mut self, generation: u64) -> (u64, Option<UpgradeEvent>) {
+    fn begin(&mut self, generation: u64, search: bool) -> (u64, Option<UpgradeEvent>) {
         let id = self.next;
         self.next += 1;
         if generation < self.generation {
@@ -6949,10 +6991,14 @@ impl UpgradeProgress {
         if generation > self.generation {
             self.generation = generation;
             self.attempts.clear();
+            self.searches.clear();
             self.upgraded = false;
         }
         let show = self.attempts.is_empty();
         self.attempts.insert(id);
+        if search {
+            self.searches.insert(id);
+        }
         (id, show.then_some(UpgradeEvent::Show))
     }
 
@@ -6962,8 +7008,28 @@ impl UpgradeProgress {
         if self.generation != generation {
             return None;
         }
+        self.searches.remove(&id);
+        // A search hold already ended when its upgrade published.
+        if !self.attempts.remove(&id) {
+            return None;
+        }
         self.upgraded |= upgraded;
-        self.attempts.remove(&id);
+        if !self.attempts.is_empty() {
+            return None;
+        }
+        Some(UpgradeEvent::Hide { upgraded: std::mem::take(&mut self.upgraded) })
+    }
+
+    /// A published upgrade settles every search still in flight; `Some(Hide)`
+    /// only when no install hold keeps the indicator lit.
+    fn release_searches(&mut self, generation: u64, upgraded: bool) -> Option<UpgradeEvent> {
+        if self.generation != generation || self.searches.is_empty() {
+            return None;
+        }
+        self.upgraded |= upgraded;
+        for id in std::mem::take(&mut self.searches) {
+            self.attempts.remove(&id);
+        }
         if !self.attempts.is_empty() {
             return None;
         }
@@ -6982,6 +7048,7 @@ impl UpgradeProgress {
         if generation > self.generation {
             self.generation = generation;
             self.attempts.clear();
+            self.searches.clear();
             self.upgraded = false;
         }
         self.attempts.is_empty().then_some(UpgradeEvent::Hide { upgraded: false })
@@ -7038,15 +7105,23 @@ fn transition(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>,
 
 /// Hold the "Upgrading quality" indicator for one attempt. The event goes out only
 /// when the aggregate becomes visible, so an overlapping attempt can't clear one
-/// that is still preparing.
-fn begin_upgrade(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64) -> UpgradeAttempt {
+/// that is still preparing. `search` marks a hold that ends as soon as any upgrade
+/// publishes; an install's hold stays until the install itself ends.
+fn begin_upgrade(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64, search: bool) -> UpgradeAttempt {
     let mut id = 0;
     transition(state, tx, wake, generation, |progress| {
-        let (begun, event) = progress.begin(generation);
+        let (begun, event) = progress.begin(generation, search);
         id = begun;
         event
     });
     UpgradeAttempt { state: state.clone(), tx: tx.clone(), wake: wake.clone(), generation, id, upgraded: false }
+}
+
+/// Release every search-phase hold once an upgrade publishes: an overlapping search
+/// still waiting on a slow addon must not keep the indicator lit. Install holds are
+/// left alone, so a copy still preparing stays visible.
+fn release_search_holds(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64) {
+    transition(state, tx, wake, generation, |progress| progress.release_searches(generation, true));
 }
 
 /// Whether a committed upgrade may be published: it was taken after the last one
@@ -7918,6 +7993,37 @@ fn interleave<I: Iterator<Item = Card>>(lists: Vec<I>, limit: usize) -> Vec<Card
 /// "Episodes for later" is listed even when empty; hide it then.
 fn saved_playlist_visible(card: &Card) -> bool {
     card.target != Target::Playlist("SE".into()) || card.subtitle.split_whitespace().any(|w| w.parse::<u64>().is_ok_and(|n| n > 0))
+}
+
+/// Where a download's cover can come from, best first: a video's largest thumbnail, which
+/// not every video has, then the largest one listed.
+fn cover_urls(thumbs: &[model::Thumb]) -> Vec<String> {
+    let Some(listed) = model::pick(thumbs, 1200) else { return Vec::new() };
+    model::ytimg_max(listed).into_iter().chain([model::sized(listed, 1200)]).collect()
+}
+
+#[cfg(test)]
+mod cover_urls_tests {
+    use super::cover_urls;
+    use crate::model::Thumb;
+
+    fn thumb(url: &str, width: u32, height: u32) -> Thumb {
+        Thumb { url: url.into(), width, height }
+    }
+
+    #[test]
+    fn a_videos_cover_is_its_largest_thumbnail() {
+        let listed = [thumb("https://i.ytimg.com/vi/abc/sddefault.jpg?s=1", 400, 225), thumb("https://i.ytimg.com/vi/abc/hq720.jpg?s=2", 800, 450)];
+        // The largest listed is there for a video without a maxresdefault.
+        assert_eq!(cover_urls(&listed), ["https://i.ytimg.com/vi/abc/maxresdefault.jpg", "https://i.ytimg.com/vi/abc/hq720.jpg?s=2"]);
+    }
+
+    #[test]
+    fn a_songs_cover_is_its_album_art_at_1200() {
+        let listed = [thumb("https://lh3.googleusercontent.com/x=w60-h60-l90-rj", 60, 60), thumb("https://lh3.googleusercontent.com/x=w120-h120-l90-rj", 120, 120)];
+        assert_eq!(cover_urls(&listed), ["https://lh3.googleusercontent.com/x=w1200-h1200-l90-rj"]);
+        assert!(cover_urls(&[]).is_empty());
+    }
 }
 
 // Larger art URL for the background / now-playing view. Only what can be fetched:
@@ -9314,18 +9420,37 @@ mod upgrade_tests {
     #[test]
     fn overlapping_attempts_share_one_indicator_and_stale_ones_are_ignored() {
         let mut progress = UpgradeProgress::default();
-        let (a, show) = progress.begin(7);
+        let (a, show) = progress.begin(7, false);
         assert!(matches!(show, Some(UpgradeEvent::Show)));
-        let (b, show) = progress.begin(7);
+        let (b, show) = progress.begin(7, false);
         assert!(show.is_none());
         // a succeeded, but b still prepares: no hide yet, and the success is kept.
         assert!(progress.end(7, a, true).is_none());
         assert!(matches!(progress.end(7, b, false), Some(UpgradeEvent::Hide { upgraded: true })));
         // A new generation resets the aggregate; an old attempt's end is ignored.
-        let (c, show) = progress.begin(8);
+        let (c, show) = progress.begin(8, false);
         assert!(matches!(show, Some(UpgradeEvent::Show)));
         assert!(progress.end(7, c, false).is_none());
         assert!(matches!(progress.end(8, c, false), Some(UpgradeEvent::Hide { upgraded: false })));
+    }
+
+    #[test]
+    fn a_published_upgrade_releases_every_search_hold_but_keeps_an_install_hold() {
+        let mut progress = UpgradeProgress::default();
+        let (auto, show) = progress.begin(7, true);
+        assert!(matches!(show, Some(UpgradeEvent::Show)));
+        // A manual search overlaps the automatic one, and its install starts preparing.
+        let (manual, show) = progress.begin(7, true);
+        assert!(show.is_none());
+        let (install, show) = progress.begin(7, false);
+        assert!(show.is_none());
+        // The publication settles both searches; the install hold keeps the indicator.
+        assert!(progress.release_searches(7, true).is_none());
+        // The released search holds ending later change nothing...
+        assert!(progress.end(7, auto, false).is_none());
+        assert!(progress.end(7, manual, false).is_none());
+        // ...and the install hold's own end is the single Hide.
+        assert!(matches!(progress.end(7, install, true), Some(UpgradeEvent::Hide { upgraded: true })));
     }
 
     #[test]
@@ -9416,12 +9541,12 @@ mod upgrade_tests {
     #[test]
     fn a_manual_ask_without_a_verified_copy_still_closes_itself() {
         let mut progress = UpgradeProgress::default();
-        let (a, _) = progress.begin(3);
+        let (a, _) = progress.begin(3, false);
         assert!(matches!(progress.end(3, a, false), Some(UpgradeEvent::Hide { upgraded: false })));
         // Nothing held: the hint closes a manual ask that never got that far.
         assert!(matches!(progress.hint(3), Some(UpgradeEvent::Hide { upgraded: false })));
         // A live attempt is not cleared by a stale manual ask.
-        let (_b, _) = progress.begin(3);
+        let (_b, _) = progress.begin(3, false);
         assert!(progress.hint(3).is_none());
     }
 
@@ -9471,9 +9596,9 @@ mod upgrade_tests {
         let state = Arc::new(std::sync::Mutex::new(UpgradeProgress::default()));
         let (tx, rx) = crossbeam_channel::unbounded();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let a = begin_upgrade(&state, &tx, &wake, 4);
+        let a = begin_upgrade(&state, &tx, &wake, 4, false);
         assert!(matches!(rx.try_recv().unwrap(), Resp::UpgradingQuality { generation: 4, active: true, upgraded: false }));
-        let b = begin_upgrade(&state, &tx, &wake, 4);
+        let b = begin_upgrade(&state, &tx, &wake, 4, false);
         // One attempt ending doesn't hide the indicator another still holds.
         assert!(rx.try_recv().is_err());
         drop(a);
@@ -9487,11 +9612,11 @@ mod upgrade_tests {
     fn a_late_attempt_from_the_old_song_cannot_reset_the_new_one() {
         let mut progress = UpgradeProgress::default();
         // The new song begins.
-        let (new, show) = progress.begin(9);
+        let (new, show) = progress.begin(9, false);
         assert!(matches!(show, Some(UpgradeEvent::Show)));
         // A late hint and begin from the old song change nothing.
         assert!(progress.hint(8).is_none());
-        let (_old, show) = progress.begin(8);
+        let (_old, show) = progress.begin(8, false);
         assert!(show.is_none());
         // The new attempt still completes into exactly one Hide.
         assert!(matches!(progress.end(9, new, true), Some(UpgradeEvent::Hide { upgraded: true })));

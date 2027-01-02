@@ -104,9 +104,11 @@ impl App {
             self.load_list(&id, false, true);
         }
         let cover = self.media_cover.lock().unwrap().take();
-        // The listed track's art.
+        // The cover's song is the one the card names (the shown track), and it arrives
+        // for whatever was shown when it was asked for.
         if let Some((id, file)) = cover
-            && self.current().is_some_and(|t| t.id == id)
+            && !crate::covers::hidden()
+            && self.shown().is_some_and(|t| t.id == id)
             && let Some(m) = &mut self.media
         {
             m.set_cover(&file);
@@ -226,11 +228,6 @@ impl App {
                     self.queue.repeat = crate::media::repeat_from_os(status);
                     if let Some(m) = &mut self.media {
                         m.resend_repeat();
-                    }
-                }
-                MediaControlEvent::SetVolume(v) => {
-                    if let Some(v) = crate::media::volume_from_os(v) {
-                        self.audio.set_volume(v);
                     }
                 }
                 // Seeks go the way the seek bar's do: to the host in a jam, to the start
@@ -743,11 +740,11 @@ impl App {
                     }
                 }
             }
-            Resp::LyricsExtras { video_id, source, target, extras, generation } => {
+            Resp::LyricsExtras { video_id, source, asked_target, target, extras, generation } => {
                 // The lyrics may have been picked anew (or reset) while this was on its
                 // way, so an answer about the ones shown before is dropped.
                 if self.shown().is_some_and(|t| t.id == video_id) && generation == self.lyrics_extras_gen {
-                    self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
+                    self.lyrics_extras = Some(std::sync::Arc::new(super::LyricsExtras { video_id, source, asked_target, target, extras }));
                 }
             }
             // A page's artwork colours, for Settings › Appearance's dynamic background:
@@ -771,6 +768,8 @@ impl App {
                 }
             }
             Resp::Art { key, art, .. } => {
+                // Asked for before covers were hidden.
+                let art = art.filter(|_| !crate::covers::hidden());
                 // An older request's failure doesn't take away a cover already showing.
                 let covered = self.art_key.as_deref() == Some(key.as_str()) && !self.art_uncovered;
                 if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {

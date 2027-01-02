@@ -1,10 +1,25 @@
-# The wiped-disk sandbox
+# The small-disk sandbox
 
-The hosted sandbox this repo is developed in wipes its disk between
-sessions and always comes back identical. Everything outside the repo is
-gone each session: the Rust toolchain, `gh`, `~/gtk-local`, `/tmp`. The
-repo comes back with the clone — which is why everything the environment
-needs lives in the repo.
+The hosted sandbox this repo is developed in keeps its `$HOME` between
+sessions now (the toolchain, `~/.cargo`'s registry cache and `~/gtk-local`
+carry over), on a small shared disk (~10 GB, with a few GB free at a
+session's start). Treat the disk as the scarce thing it is: no `target/`
+may be left growing, and a session that reads the disk near full cleans
+up before starting. `gh` may or may not be installed — bootstrap's
+install of it is best-effort (its checksum fetch can fail), and a
+session has started without it; when it's missing, the REST API with
+`curl` covers everything (see the top of AGENTS.md). The repo comes back
+with the clone — which is why everything the environment needs lives in
+the repo.
+
+**The gates run on GitHub Actions, not here, for PR work**: pushing the
+branch runs `.github/workflows/check.yml` (clippy; the tests and the
+release builds on all three desktops) against the PR, and reading the
+runs back through the API costs nothing. A local clippy or test is a
+slow, disk-filling duplicate of what CI already does — the user's
+standing instruction is to push and let CI run them, and to spend local
+time only on the parse-only rustc pass described in AGENTS.md. The
+patch hand-over (no token, no CI run) keeps the local gates.
 
 ## First commands of a session
 
@@ -14,10 +29,11 @@ git clone https://github.com/LoserDenji/Bitchord-Desktop-Revived.git bitchord &&
 . scripts/env.sh
 ```
 
-One sanity check, then start working:
+One sanity check, then start working — `gh` isn't part of it (its install
+is best-effort, and the REST API covers everything without it):
 
 ```bash
-cargo --version && gh --version && test -d ~/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig
+cargo --version && test -d ~/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig
 ```
 
 Do NOT spend turns probing the environment (`which cargo`, `pkg-config
@@ -29,9 +45,9 @@ the truth.
 - Rust via rustup, `--profile minimal`, into `~/.cargo`, plus the `clippy`
   component (the lint gate is part of every hand-over; the minimal profile
   alone doesn't carry it — a missing-component `cargo clippy` has stalled a
-  session before). A pinned toolchain (rust-toolchain.toml) is fetched by
-  rustup on first use, after which
-  `cargo clippy --locked --all-targets -- -D warnings` runs like a check.
+  session before). There is no `rust-toolchain.toml` pin in the repo — an
+  earlier draft of this file said there was, and a session spent time
+  looking for it — rustup's default stable is what CI and the gates run on.
 - `gh` into `~/.local/bin` (env.sh puts it on PATH). There is no GitHub
   token in the sandbox **unless the user's message hands one over** — a
   session asked to push a PR comes with one (the PR flow at the top of
@@ -113,6 +129,18 @@ the truth.
   and the test profile leave their own once both have run, so pick the
   freshest of those (the profile whose link just failed) — then
   `cargo clean -p openssl-sys` and rerun.
+
+  On the current image the hijack is not hypothetical: `/usr/lib/x86_64-linux-gnu`
+  ships `libcrypto.a`, so the first `cargo test` of a session hits it. Copy
+  the archives as soon as the first build has produced them (the `cargo
+  check` of a clippy gate is enough — the build script's `out` is there) and
+  before the test profile reaches `openssl-sys`; started early enough, the
+  test run embeds the vendored lib first time and no `cargo clean -p
+  openssl-sys` is needed. Two traps: a `cargo clean`/build command that
+  hangs on "Blocking waiting for file lock" is waiting on another cargo
+  running — kill the waiting one, not the build; and a bootstrap rerun
+  repairs `~/gtk-local` with `rm -f ./*.a`, deleting the copied archives —
+  re-copy them after any bootstrap run that follows an openssl build.
 - **The workspace filesystem is 9p.** File leases don't work on it, so the
   AppImage file-lease test can never pass here. That failure is the
   environment, not the code — skip it and note that in the PR.
@@ -135,6 +163,13 @@ the truth.
 
   Bootstrap writes `~/gtk-local/.bootstrap-ready` only after the prefix is
   complete; reruns always repair the `.so` links and stub `.pc` files.
+- **The image as of 2026-12 is Debian 13 (trixie), not the Ubuntu noble the
+  private-apt fallback above is written for** — and its system apt lists are
+  already populated, so bootstrap's *first* `apt-get download` (deb.debian.org,
+  trixie) succeeds and the fallback never runs; bootstrap takes about a minute.
+  A future image with empty lists again may need the fallback's `sources.list`
+  pointed at the distro it actually is. The system `libcrypto.a` hijack below
+  is unchanged: trixie's image ships `/usr/lib/x86_64-linux-gnu/libcrypto.a`.
 - **Some GTK .pc files need extra -dev debs.** The listed packages are only
   the direct ones; pkg-config also asks for private deps (mount, libselinux,
   libbrotli, graphite2, fontconfig's expat, …) whose .pc files live in
@@ -172,13 +207,28 @@ the truth.
   `command not found`.
 - **The full test gate outlives a single command window.** Cold, it takes
   more than ten minutes; instead of retrying inline, run it detached and
-  poll — `nohup sh -c 'cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1' > /tmp/test.log 2>&1 &`
-  — `nohup` runs a program, not a shell chain, so the `sh -c` is what
-  carries the cd/source/cargo sequence — then `tail /tmp/test.log` between
-  other work. (An `&` at the end of a tool command backgrounds the whole
-  `cd && … && nohup …` chain, not just the `nohup`: the chain dies with the
-  command window, half-deleting whatever it was doing. Keep the `nohup sh
-  -c` as its own statement, after the synchronous parts have finished.)
+  poll. On the 2026-12 image a `nohup … &` does not survive — the `nohup`'d
+  shell is killed with the tool window that launched it (observed: an empty
+  log, no status file, no process left) — so the gate goes through the
+  session runner's own background-command mechanism, which keeps the
+  process alive between commands and captures its output: remove a stale
+  `/tmp/test.status` first, then submit
+  `cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1; echo $? > /tmp/test.status`
+  as one background command — the runner runs it through a shell of its
+  own, so the whole cd/source/cargo sequence travels together — and read
+  the output it captures between other work. (A plain `&` at the end of a
+  tool command is not that mechanism: it backgrounds the whole
+  `cd && … && cargo …` chain inside the tool window, and the chain dies
+  with it, half-deleting whatever it was doing.) The captured output alone
+  loses cargo's exit status — a run interrupted halfway reads as a
+  finished one — which is why the chain still writes it to
+  `/tmp/test.status`: 0 passes, nonzero fails, and a file still missing
+  means the run is going or was interrupted. The last thing the gate runs
+  is build.rs's own smoke binary
+  (`Running macos/native_smoke.rs (target/debug/build/bitchord/<hash>/out/native_atmos-<hash>)`),
+  which prints no `test result:` line of its own: the log ending right
+  there is the run finishing normally, not a truncated one — check the
+  status file, don't re-run the gate over it.
 - **`target/debug/` comes without `deps/` and without `.fingerprint/` on
   this toolchain (cargo 1.101).** A finished pass leaves only `build/` and
   `incremental/` there, and unit freshness is tracked through
@@ -223,7 +273,10 @@ the truth.
   `/tmp/profile` or `/tmp/shots` from docs/headless.md),
   `pip cache purge`, `npm cache clean --force`, `apt-get clean` where the
   user can run it, the browser tool caches (`~/.cache/ms-playwright`,
-  `~/.cache/puppeteer` — over 1 GB together on one image), and
+  `~/.cache/puppeteer` — over 1 GB together on one image),
+  `~/.cargo/registry/cache` (the `.crate` tarballs — the sources are
+  already extracted beside them in `registry/src`, so builds never read
+  the tarballs again; ~150 MB), and
   `~/gtk-local/debs` — the `.deb` files bootstrap downloads are only read
   while the prefix is being built; once `~/gtk-local/.bootstrap-ready`
   exists a rerun skips the download wholesale, so the folder (~40 MB) is
@@ -237,7 +290,22 @@ the truth.
   is still on in both profiles, so the next workspace rebuild grows the
   cache right back — `CARGO_INCREMENTAL=0` on the later commands is what
   keeps the space reclaimed. Never free space by deleting `target/`
-  mid-session: the rebuild costs more time than the space it frees.
+  mid-session: the rebuild costs more time than the space it frees. When
+  the disk does fill, the test link can die before the OOM story even
+  starts — `collect2: fatal error: ld terminated with signal 7 [Bus
+  error]` is the linker's mmap failing on a full filesystem, not memory
+  and not a broken binary: free the incremental cache and rerun with
+  `CARGO_INCREMENTAL=0`. The 2026-12 image has less room than that math
+  assumed (a 4.1 GB `/usr` before anything of the session's) *and* a
+  transient platform job — a `tar -xzpf -` extraction run as the user —
+  that takes ~3.5 GB for a minute or two and can ENOSPC a build in flight
+  (`couldn't create a temp dir … No space left on device` at a crate's
+  rmeta): that one frees itself, but ~2 GB of headroom does not cover it —
+  a build with 2 GB free still dies when the extraction starts. Reserve
+  the extraction's ~3.5 GB on top of the build's own room (start the gate
+  with ~5.5 GB free, or accept that a build can die mid-flight through no
+  fault of its own while the transient job runs) and rerun the gate, the
+  built deps are still warm.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to

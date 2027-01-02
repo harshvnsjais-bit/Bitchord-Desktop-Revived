@@ -57,6 +57,7 @@ pub enum Provider {
     LrcredSynced,
     OriginalRetimed,
     UnisonPlain,
+    YoutubeSynced,
     YoutubeCaptions,
     YoutubePlain,
     LrclibPlain,
@@ -77,7 +78,7 @@ pub enum SyncKind {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 22] = [
+    pub const ALL: [Provider; 23] = [
         Provider::BLyricsRich,
         Provider::UnisonRich,
         Provider::BinimumRich,
@@ -97,6 +98,7 @@ impl Provider {
         Provider::OriginalRetimed,
         Provider::UnisonPlain,
         Provider::YoutubeCaptions,
+        Provider::YoutubeSynced,
         Provider::YoutubePlain,
         Provider::LrclibPlain,
         Provider::GeniusPlain,
@@ -127,6 +129,7 @@ impl Provider {
             Provider::MusixmatchSynced => "musixmatch-synced",
             Provider::LrcredSynced => "lrcred-synced",
             Provider::OriginalRetimed => "original-retimed",
+            Provider::YoutubeSynced => "yt-synced",
             Provider::UnisonPlain => "unison-plain",
             Provider::YoutubeCaptions => "youtube-captions",
             Provider::YoutubePlain => "youtube-music",
@@ -164,7 +167,7 @@ impl Provider {
             Provider::LegatoSynced => "Better Lyrics Legato",
             Provider::OriginalRetimed => crate::tr!("player-lyrics-original-retimed"),
             Provider::YoutubeCaptions => "YouTube captions",
-            Provider::YoutubePlain => "YouTube Music",
+            Provider::YoutubeSynced | Provider::YoutubePlain => "YouTube Music",
             Provider::GeniusPlain => "Genius",
             Provider::LocalSynced | Provider::LocalPlain => crate::tr!("lyrics-source-local-file"),
         }
@@ -182,6 +185,7 @@ impl Provider {
             | Provider::MusixmatchSynced
             | Provider::LrcredSynced
             | Provider::OriginalRetimed
+            | Provider::YoutubeSynced
             | Provider::YoutubeCaptions
             | Provider::LocalSynced => SyncKind::Line,
             Provider::UnisonPlain | Provider::YoutubePlain | Provider::LrclibPlain | Provider::GeniusPlain | Provider::LocalPlain => SyncKind::Unsynced,
@@ -637,7 +641,7 @@ impl Client {
             }
             form.push(("alwaysFetchMetadata", "false".to_owned()));
             form.push(("token", jwt.clone()));
-            let resp = self.http.post(format!("{API}v2/lyrics")).form(&form).timeout(Duration::from_secs(20)).send().await?;
+            let resp = self.http.post(format!("{API}v2/lyrics")).form(&form).timeout(Duration::from_secs(6)).send().await?;
             if resp.status() == reqwest::StatusCode::FORBIDDEN && attempt == 0 {
                 jwt = self.token(true).await?;
                 continue;
@@ -654,7 +658,7 @@ impl Client {
         if let Some(a) = q.album {
             params.push(("album", a.to_owned()));
         }
-        let resp = self.http.get(UNISON_API).query(&params).timeout(Duration::from_secs(10)).send().await?;
+        let resp = self.http.get(UNISON_API).query(&params).timeout(Duration::from_secs(6)).send().await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(vec![]);
         }
@@ -685,7 +689,7 @@ impl Client {
             .query(&params)
             // LRCLib asks clients to say who they are.
             .header(reqwest::header::USER_AGENT, concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/LoserDenji/Bitchord-Desktop-Revived)"))
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(6))
             .send()
             .await?
             .error_for_status()?
@@ -766,7 +770,7 @@ impl Client {
                 .http
                 .post(format!("{API}verify-turnstile"))
                 .json(&serde_json::json!({ "token": turnstile }))
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(7))
                 .send()
                 .await?
                 .error_for_status()?
@@ -869,7 +873,7 @@ impl Client {
             .header("User-Agent", APPLE_UA)
             .bearer_auth(&token)
             .header("Origin", APPLE_WEB)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(6))
             .send()
             .await?
             .error_for_status()?
@@ -921,13 +925,17 @@ impl Client {
             ("duration", q.duration.unwrap_or(0).to_string()),
             ("album", q.album.unwrap_or_default().to_owned()),
         ];
-        let asks = LYRICSPLUS_MIRRORS.iter().map(|host| {
-            let url = format!("{host}/v2/lyrics/get");
-            let params = params.clone();
-            async move { self.http.get(&url).query(&params).timeout(Duration::from_secs(12)).send().await?.error_for_status()?.text().await }
-        });
-        let answers = futures_util::future::join_all(asks).await;
-        for body in answers.into_iter().flatten() {
+        let mut asks: futures_util::stream::FuturesUnordered<_> = LYRICSPLUS_MIRRORS
+            .iter()
+            .map(|host| {
+                let url = format!("{host}/v2/lyrics/get");
+                let params = params.clone();
+                async move { self.http.get(&url).query(&params).timeout(Duration::from_secs(6)).send().await?.error_for_status()?.text().await }
+            })
+            .collect();
+        use futures_util::StreamExt;
+        while let Some(res) = asks.next().await {
+            let Ok(body) = res else { continue };
             let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
             let lines = from_lyricsplus(&v, q.duration.unwrap_or(0) as i32 * 1000);
             if let Some(l) = Lyrics::new(Provider::LyricsPlusRich, lines, None, vec![]) {
@@ -975,7 +983,7 @@ impl Client {
                 .get("https://genius.com/api/search/multi")
                 .query(&[("q", query)])
                 .header("User-Agent", APPLE_UA)
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(6))
                 .send()
                 .await
             {
@@ -1790,7 +1798,8 @@ fn original_title(title: &str) -> Option<(String, SpeedEdit)> {
 
 fn original_lookup(q: &Query<'_>, sources: &[Lyrics]) -> Option<(String, SpeedEdit, f64)> {
     let duration = q.duration.filter(|d| *d > 0)?;
-    if q.main_artist.trim().is_empty() || sources.iter().any(|l| l.sync != Sync::None && usable(l)) {
+    // YouTube Music's don't count: it can give an edit the original's times.
+    if q.main_artist.trim().is_empty() || sources.iter().any(|l| l.provider != Provider::YoutubeSynced && l.sync != Sync::None && usable(l)) {
         return None;
     }
     let (title, edit) = original_title(q.bare_song)?;
@@ -1835,6 +1844,30 @@ fn scale_timestamps(lines: &mut [Line], ratio: f64) {
             part.dur = scale(part.dur);
         }
     }
+}
+
+/// YouTube Music's own lyrics for a song `song_ms` long: its Lyrics tab as the mobile app
+/// gets it (`innertube::timed_lyrics`), when every line has its time, and the tab's `text`.
+pub fn from_youtube(text: &str, tab: &Value, song_ms: i32) -> Vec<Lyrics> {
+    let lines = tab["contents"]["elementRenderer"]["newElement"]["type"]["componentType"]["model"]["timedLyricsModel"]["lyricsData"]["timedLyricsData"].as_array();
+    let ms = |v: &Value| v.as_str()?.parse::<i32>().ok();
+    let timed = lines
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            let start = ms(&l["cueRange"]["startTimeMilliseconds"])?;
+            let end = ms(&l["cueRange"]["endTimeMilliseconds"])?;
+            Some(Line { start, dur: end - start, text: l["lyricLine"].as_str()?.trim().to_owned(), ..Default::default() })
+        })
+        .collect::<Option<Vec<_>>>()
+        // Times past the song's end are another version's, as some sped-up songs have. The
+        // song's length is in whole seconds.
+        .filter(|t| song_ms == 0 || t.iter().all(|l| l.start < song_ms + 1000));
+    // A note stands for a stretch nobody sings over.
+    let sung = timed.unwrap_or_default().into_iter().filter(|l| l.text != "\u{266a}").collect();
+    let synced = Lyrics::new(Provider::YoutubeSynced, insert_instrumentals(sung, song_ms), None, vec![]);
+    let plain = Lyrics::new(Provider::YoutubePlain, parse_plain(text), None, vec![]).filter(usable);
+    synced.into_iter().chain(plain).collect()
 }
 
 /// A Unison answer (`unison.ts`): TTML, LRC or plain text.
@@ -2047,14 +2080,20 @@ fn word_stamps(s: &str) -> Vec<(std::ops::Range<usize>, &str)> {
 }
 
 fn stamps(s: &str, open: char, close: char) -> Vec<(std::ops::Range<usize>, &str)> {
-    let mut out = Vec::new();
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let mut out: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
     let mut i = 0;
+    // Nothing but line stamps so far. Further on, "[12:30]" is one of the words.
+    let mut front = open == '[';
     while let Some(o) = s[i..].find(open) {
         let o = i + o;
         let Some(c) = s[o + 1..].find(close) else { break };
         let inner = &s[o + 1..o + 1 + c];
+        // Short-circuited: a rejected tag leaves `front` false, and the same whitespace
+        // prefix needn't be rescanned for every tag after it.
+        front = front && s[out.last().map_or(0, |(r, _)| r.end)..o].trim().is_empty();
         let is_time = inner.split_once(':').is_some_and(|(m, sec)| {
-            !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()) && sec.split_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|b| b.is_ascii_digit()))
+            digits(m) && sec.split_once('.').map_or(front && digits(sec), |(a, b)| digits(a) && digits(b))
         });
         if is_time {
             out.push((o..o + c + 2, inner));
@@ -2089,6 +2128,12 @@ fn remove_ranges(s: &str, ranges: &[(std::ops::Range<usize>, &str)]) -> String {
     out.push_str(&s[at..]);
     out
 }
+
+/// How much text one line's timestamps may expand into (parse_lrc): a chorus's few
+/// dozen of them are a few KiB, while a file can carry enough of them to be a memory
+/// exhaust — so the copies stop at the size the importer allows the file itself
+/// (`IMPORT_LIMIT`, src/ui/dialogs.rs).
+const EXPANSION: usize = 2 * 1024 * 1024;
 
 /// `parseLRC`: line LRC, enhanced (word-by-word) LRC and `[bg: …]` background vocals.
 pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
@@ -2156,8 +2201,25 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
         if is_credit_line(&plain) {
             continue;
         }
-        lines.push(Line { start: c, dur: u - c, text: b.trim().to_owned(), parts, ..Default::default() });
+        let line = Line { start: c, dur: u - c, text: b.trim().to_owned(), parts, ..Default::default() };
+        if line.parts.is_empty() {
+            // Sung at each of its times: a file can write a chorus once, with all of them.
+            // Every copy carries the whole text, so a set of timestamps out to exhaust
+            // memory is stopped at what the importer allows the file itself.
+            let mut expanded = 0;
+            for &start in &times {
+                expanded += line.text.len();
+                if expanded > EXPANSION {
+                    break;
+                }
+                lines.push(Line { start, dur: 0, ..line.clone() });
+            }
+        } else {
+            lines.push(line);
+        }
     }
+    // Repeats belong further down, and files have the odd time out of order.
+    lines.sort_by_key(|l| l.start);
     let n = lines.len();
     for l in 0..n {
         if l + 1 < n {
@@ -2191,8 +2253,12 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
     }
     if let Some(off) = meta.get("offset") {
         // A cast that saturates and a subtraction that does: a file's offset can be any
-        // number, and an absurd one mustn't overflow.
-        let off = (off.trim().parse::<f64>().unwrap_or(0.0) * 1000.0) as i32;
+        // number, and an absurd one mustn't overflow. A whole number is milliseconds, the
+        // tag's own unit; a decimal one is seconds.
+        let off = match off.trim().parse::<i64>() {
+            Ok(ms) => ms.clamp(i32::MIN.into(), i32::MAX.into()) as i32,
+            Err(_) => (off.trim().parse::<f64>().unwrap_or(0.0) * 1000.0) as i32,
+        };
         for a in &mut lines {
             a.start = a.start.saturating_sub(off);
             for p in &mut a.parts {
@@ -3045,11 +3111,38 @@ mod tests {
         for sync in [Sync::Line, Sync::Word] {
             assert!(original_lookup(&q, &[timed(&[(1000, 500, "exact", false)], sync)]).is_none());
         }
+        // YouTube Music's times can be the original's, and the retimed ones go before them.
+        let youtube = Lyrics { provider: Provider::YoutubeSynced, ..timed(&[(1000, 500, "original's", false)], Sync::Line) };
+        assert!(original_lookup(&q, &[youtube]).is_some());
+        let at = |p| Provider::ALL.iter().position(|q| *q == p);
+        assert!(at(Provider::OriginalRetimed) < at(Provider::YoutubeSynced));
         q.bare_song = "Song";
         assert!(original_lookup(&q, &[]).is_none());
         q.bare_song = "Song (Slowed)";
         q.duration = None;
         assert!(original_lookup(&q, &[]).is_none());
+    }
+
+    /// A cue in YouTube Music's own timed answer, the mobile app's shape.
+    fn youtube_cue(line: &str, start: &str, end: &str) -> serde_json::Value {
+        serde_json::json!({"lyricLine": line, "cueRange": {"startTimeMilliseconds": start, "endTimeMilliseconds": end}})
+    }
+
+    fn youtube_tab(cues: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"contents": {"elementRenderer": {"newElement": {"type": {"componentType": {"model": {"timedLyricsModel": {"lyricsData": {"timedLyricsData": cues}}}}}}}}})
+    }
+
+    /// Some sped-up songs come with a longer version's times: "Hold the Drama (Sped Up)"
+    /// (3JyI190CTN4) is 2:36 long, with a line at 2:50.
+    #[test]
+    fn youtube_times_past_the_songs_end_are_another_versions() {
+        let tab = youtube_tab(serde_json::json!([youtube_cue("One", "1000", "4000"), youtube_cue("Two", "170500", "174400")]));
+        let got = |song_ms| from_youtube("One\nTwo", &tab, song_ms).iter().map(|l| l.provider).collect::<Vec<_>>();
+        assert_eq!(got(156_000), [Provider::YoutubePlain]);
+        // The length is in whole seconds, and 0 when it isn't known.
+        for song_ms in [170_000, 0] {
+            assert_eq!(got(song_ms), [Provider::YoutubeSynced, Provider::YoutubePlain]);
+        }
     }
 
     #[test]
@@ -3064,6 +3157,55 @@ mod tests {
         assert_eq!(l[1].start, 40000);
         // Last line runs to the end of the song.
         assert_eq!(l[1].dur, 20000);
+    }
+
+    #[test]
+    fn a_whole_number_lrc_offset_is_milliseconds() {
+        // The LRC tag's own unit, as `.lrc` files write it; positive shows the words sooner.
+        for (off, start) in [("+500", 4500), ("-500", 5500), ("250", 4750), ("0.5", 4500)] {
+            let l = from_local_file(&format!("[offset:{off}]\n[00:05.00]Hello\n[00:07.00]World"), 10_000).unwrap();
+            assert_eq!(l.lines[0].start, start, "{off}");
+        }
+    }
+
+    #[test]
+    fn an_lrc_line_with_several_times_is_sung_at_each() {
+        let l = parse_lrc("[00:10.00]Verse\n[01:00.00][00:20.00]Chorus\n[00:30.00]Bridge\n[01:10.00]", 80_000);
+        let got: Vec<_> = l.iter().map(|l| (l.start, l.dur, l.text.as_str())).collect();
+        assert_eq!(got, [(10_000, 10_000, "Verse"), (20_000, 10_000, "Chorus"), (30_000, 30_000, "Bridge"), (60_000, 10_000, "Chorus"), (70_000, 10_000, "")]);
+    }
+
+    #[test]
+    fn a_line_with_too_many_times_expands_only_so_far() {
+        // Each timestamp carries a whole copy of the text: 40 of a 100 KiB line would
+        // be 4 MiB, and a set of them out to exhaust memory is cut at the file limit.
+        let times: String = (0..40).map(|m| format!("[{m:02}:00.00]")).collect();
+        let text = "a".repeat(100 * 1024);
+        let l = parse_lrc(&format!("{times}{text}"), 3_600_000);
+        let copied = l.iter().filter(|l| l.text == text).count();
+        assert_eq!(copied, EXPANSION / (100 * 1024));
+        assert!(copied < 40);
+    }
+
+    #[test]
+    fn an_lrc_time_out_of_order_does_not_cut_the_line_before_it() {
+        // A blank line stamped 3 s in the middle of a song, as NetEase has them.
+        let l = parse_lrc("[00:01.00]One\n[01:27.44]Two\n[00:03.00]\n[01:30.76]Three", 100_000);
+        let two = l.iter().find(|l| l.text == "Two").unwrap();
+        assert_eq!((two.start, two.dur), (87_440, 3_320));
+        // Lines at one time stay as the file has them.
+        let l = parse_lrc("[00:05.00]Hello\n[00:05.00]你好\n[00:01.00]Before", 10_000);
+        assert_eq!(l.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Before", "Hello", "你好"]);
+    }
+
+    #[test]
+    fn an_lrc_time_without_hundredths_is_a_time() {
+        let l = from_local_file("[00:05]Hello\n[00:07][00:12]World", 15_000).unwrap();
+        assert_eq!(l.provider, Provider::LocalSynced);
+        assert_eq!(l.lines.iter().map(|l| (l.start, l.text.as_str())).collect::<Vec<_>>(), [(5000, "Hello"), (7000, "World"), (12_000, "World")]);
+        // Only in front of a line: a time of day in the words is one of the words.
+        let l = parse_lrc("[00:05.00]Meet me at [12:30] sharp", 10_000);
+        assert_eq!((l.len(), l[0].start, l[0].text.as_str()), (1, 5000, "Meet me at [12:30] sharp"));
     }
 
     #[test]

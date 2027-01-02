@@ -10,6 +10,9 @@ use crate::lyrics::{Line, Lyrics, LyricsSet, Provider, SyncKind};
 pub struct Prefs {
     pub order: Vec<(Provider, bool)>,
     pub target: String,
+    /// Used when the lyrics are already in `target`.
+    pub fallback_target: Option<String>,
+    pub skip_romanization: BTreeSet<&'static str>,
     pub skip_translation: BTreeSet<&'static str>,
     pub global_offset: f32,
     pub word_trim: f32,
@@ -58,6 +61,14 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("zh-TW", "Chinese (Traditional)"),
 ];
 
+/// Only skip a language identified by the selected lyrics source.
+fn excluded(languages: &BTreeSet<&str>, language: Option<&str>) -> bool {
+    language.is_some_and(|tag| {
+        let base = base_language(tag);
+        languages.iter().any(|code| code.eq_ignore_ascii_case(base))
+    })
+}
+
 impl Prefs {
     pub fn load(get: &dyn Fn(&str) -> Option<String>) -> Self {
         // Stored like the extension's `preferredProviderList`: keys in order, "d_" = off;
@@ -95,12 +106,17 @@ impl Prefs {
             order.insert(at, (*p, true));
         }
         let num = |k: &str| get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-        let skipped = get("lyric_skip_languages").unwrap_or_default();
-        let skipped: BTreeSet<_> = skipped.split(',').collect();
+        let skipped = |key: &str| {
+            let saved = get(key).unwrap_or_default();
+            let codes: BTreeSet<_> = saved.split(',').collect();
+            source_languages().map(|(base, _)| base).filter(|base| codes.contains(base)).collect()
+        };
         Self {
             order,
             target: get("lyric_lang").filter(|l| !l.is_empty()).unwrap_or_else(|| "en".into()),
-            skip_translation: source_languages().map(|(base, _)| base).filter(|base| skipped.contains(base)).collect(),
+            fallback_target: get("lyric_fallback_lang").filter(|l| !l.is_empty()),
+            skip_romanization: skipped("lyric_skip_romanization"),
+            skip_translation: skipped("lyric_skip_languages"),
             global_offset: num("lyric_offset"),
             word_trim: num("lyric_trim_word"),
             line_trim: num("lyric_trim_line"),
@@ -123,6 +139,8 @@ impl Prefs {
         let order: Vec<String> = self.order.iter().map(|(p, on)| if *on { p.key().to_owned() } else { format!("d_{}", p.key()) }).collect();
         storage.set_string("lyric_providers", order.join(","));
         storage.set_string("lyric_lang", self.target.clone());
+        storage.set_string("lyric_fallback_lang", self.fallback_target.clone().unwrap_or_default());
+        storage.set_string("lyric_skip_romanization", self.skip_romanization.iter().copied().collect::<Vec<_>>().join(","));
         storage.set_string("lyric_skip_languages", self.skip_translation.iter().copied().collect::<Vec<_>>().join(","));
         storage.set_string("lyric_offset", format!("{:.1}", self.global_offset));
         storage.set_string("lyric_trim_word", format!("{:.1}", self.word_trim));
@@ -138,12 +156,33 @@ impl Prefs {
         storage.set_string("lyric_pins", serde_json::to_string(&pins).unwrap_or_default());
     }
 
-    /// Only skip a language identified by the selected lyrics source.
+    pub fn skips_romanization(&self, language: Option<&str>) -> bool {
+        excluded(&self.skip_romanization, language)
+    }
+
     pub fn skips_translation(&self, language: Option<&str>) -> bool {
-        language.is_some_and(|tag| {
-            let base = base_language(tag);
-            self.skip_translation.iter().any(|code| code.eq_ignore_ascii_case(base))
-        })
+        excluded(&self.skip_translation, language)
+    }
+
+    /// Translation language for lyrics in `language`: uses `fallback_target` when the source
+    /// identifies the same base language as `target`, otherwise `target`.
+    pub fn target_for(&self, language: Option<&str>) -> &str {
+        if let (Some(fallback), Some(tag)) = (self.fallback_target.as_deref(), language)
+            && base_language(tag).eq_ignore_ascii_case(base_language(&self.target))
+            && !base_language(fallback).eq_ignore_ascii_case(base_language(&self.target))
+        {
+            return fallback;
+        }
+        &self.target
+    }
+
+    /// The other of the two languages, to try when the source omitted or misreported its
+    /// language and the lyrics turn out to already be in `target_for(language)`. `None`
+    /// without a fallback language picked.
+    pub fn fallback_for(&self, language: Option<&str>) -> Option<&str> {
+        let target = self.target_for(language);
+        let fallback = self.fallback_target.as_deref().filter(|fb| !fb.is_empty())?;
+        [fallback, self.target.as_str()].into_iter().find(|l| !base_language(l).eq_ignore_ascii_case(base_language(target)))
     }
 
     /// Sources that have lyrics for this song, in the listener's order (switched-off ones
@@ -275,6 +314,67 @@ mod tests {
     }
 
     #[test]
+    fn fallback_target_switches_only_when_lyrics_match_primary_and_survives_restart() {
+        let mut p = Prefs::load(&|_| None);
+        assert_eq!(p.fallback_target, None);
+        p.target = "tr".into();
+        assert_eq!(p.target_for(Some("tr")), "tr");
+
+        p.fallback_target = Some("en".into());
+        assert_eq!(p.target_for(Some("tr")), "en");
+        // Tagged Turkish but found to be English already: Turkish after all.
+        assert_eq!(p.fallback_for(Some("tr")), Some("tr"));
+        assert_eq!(p.target_for(Some("TR-TR")), "en");
+        assert_eq!(p.target_for(Some("en")), "tr");
+        assert_eq!(p.fallback_for(Some("en")), Some("en"));
+        assert_eq!(p.target_for(Some("ja")), "tr");
+        assert_eq!(p.target_for(None), "tr");
+        assert_eq!(p.fallback_for(None), Some("en"));
+
+        let mut storage = Strings::default();
+        p.save(&mut storage);
+        let back = Prefs::load(&|k| storage.0.get(k).cloned());
+        assert_eq!(back.fallback_target.as_deref(), Some("en"));
+        assert_eq!(back.target_for(Some("tr")), "en");
+
+        // Same base language between primary and fallback keeps the primary target.
+        p.target = "en".into();
+        p.fallback_target = Some("en-US".into());
+        assert_eq!(p.target_for(Some("en-GB")), "en");
+
+        // Older YouTube code for Hebrew matches `he`.
+        p.target = "he".into();
+        p.fallback_target = Some("en".into());
+        assert_eq!(p.target_for(Some("iw-IL")), "en");
+
+        // Clearing fallback saves and restores as None.
+        p.fallback_target = None;
+        p.save(&mut storage);
+        let cleared = Prefs::load(&|k| storage.0.get(k).cloned());
+        assert_eq!(cleared.fallback_target, None);
+    }
+
+    #[test]
+    fn romanization_exceptions_are_independent_of_translation() {
+        let mut p = Prefs::load(&|k| (k == "lyric_skip_languages").then(|| "hi".into()));
+        assert!(!p.skips_romanization(Some("hi")));
+        // The fork's language list is its twenty translation targets, so the pair the
+        // check proves independence with comes from it (upstream's list is larger).
+        p.skip_romanization.insert("tr");
+        let mut storage = Strings::default();
+        p.save(&mut storage);
+        let back = Prefs::load(&|k| storage.0.get(k).cloned());
+        for lang in ["tr", "TR-TR", "tr_TR"] {
+            assert!(back.skips_romanization(Some(lang)));
+            assert!(!back.skips_translation(Some(lang)));
+        }
+        assert!(back.skips_translation(Some("hi")));
+        for lang in [None, Some("und"), Some("hi"), Some("trk")] {
+            assert!(!back.skips_romanization(lang));
+        }
+    }
+
+    #[test]
     fn translation_exceptions_follow_the_source_language_and_survive_a_restart() {
         let mut p = Prefs::load(&|_| None);
         assert!(!p.skips_translation(Some("de")));
@@ -334,8 +434,10 @@ mod tests {
             let i = p.order.iter().position(|(q, _)| *q == Provider::OriginalRetimed).unwrap();
             assert!(p.order[i].1);
             assert!(p.order[..i].iter().all(|(q, _)| q.sync() != SyncKind::Unsynced));
-            // Past the retimed source only plain ones and the fork's low-ranked captions remain.
-            assert!(p.order[i + 1..].iter().all(|(q, _)| q.sync() == SyncKind::Unsynced || *q == Provider::YoutubeCaptions));
+            // Past the retimed source only plain ones and the fork's low-ranked YouTube
+            // sources remain: captions, and YouTube Music's own timed lyrics — the timed
+            // one outranks its plain one but stays below every outside source.
+            assert!(p.order[i + 1..].iter().all(|(q, _)| q.sync() == SyncKind::Unsynced || matches!(*q, Provider::YoutubeCaptions | Provider::YoutubeSynced)));
         }
         let get = |k: &str| (k == "lyric_providers").then(|| "d_original-retimed".to_owned());
         assert!(Prefs::load(&get).order.contains(&(Provider::OriginalRetimed, false)));

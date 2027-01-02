@@ -170,6 +170,11 @@ pub enum AudioCmd {
     /// current at `at`): following someone else's playback (listen together).
     SeekLive { pos: Duration, at: std::time::Instant },
     Volume { value: f32, speaker: Option<u64>, logarithmic: bool },
+    /// A relative turn of the volume (the tray wheel), for the output it was queued for
+    /// (`speaker`: that generation, or this computer's own): applied against that
+    /// owner's level on the audio thread, so turns queuing up before it applies the
+    /// first still add up.
+    VolumeBy { by: f32, speaker: Option<u64> },
     LogVolume(bool),
     /// The output device failed (unplugged, headphones disconnected): sent by the
     /// device's error callback so the audio thread reopens one.
@@ -1307,6 +1312,13 @@ impl AudioHandle {
         Self { tx, status: Arc::new(AudioStatus::default()) }
     }
 
+    /// One with no player behind it, and what it's sent.
+    #[cfg(test)]
+    pub(crate) fn unplayed() -> (Self, Receiver<AudioCmd>) {
+        let (tx, rx) = unbounded();
+        (Self { tx, status: Arc::new(AudioStatus::default()) }, rx)
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }
@@ -1476,6 +1488,19 @@ impl AudioHandle {
         self.send(AudioCmd::Volume { value: v, speaker: slider.speaker.map(|(generation, _)| generation), logarithmic: slider.logarithmic });
     }
 
+    /// Turn the volume by `by` (the tray wheel): relative, so turns accepted before the
+    /// audio thread applied the first still add up — `volume()` reads only what it
+    /// committed, so a turn computed against it loses one. The owner is the one the
+    /// slider names now: a speaker connecting before the turn is applied doesn't take
+    /// it over.
+    pub fn volume_by(&self, by: f32) {
+        if self.status.volume_locked() {
+            return;
+        }
+        let speaker = self.status.volume.lock().unwrap().speaker.map(|(generation, _)| generation);
+        self.send(AudioCmd::VolumeBy { by, speaker });
+    }
+
     pub fn set_output_mode(&self, mode: OutputMode, asio_device: Option<String>) {
         self.send(AudioCmd::SetOutputMode { mode, asio_device, destination: None });
     }
@@ -1516,6 +1541,14 @@ struct SeekJob {
     seek: u64,
 }
 
+/// Whether a seek in the playing decoder won't wait on the download, which would hold up the
+/// device's callback (silence until it's there). A windowed file — and a podcast feed's, which
+/// is one — reads at the new spot, so all of it has to be in memory. A small file was read to
+/// its end to build its seekable decoder, so its seek never waits.
+fn seeks_without_waiting(s: &Shared) -> bool {
+    (!s.feed && !s.windowed()) || s.is_complete()
+}
+
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
 fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
@@ -1548,6 +1581,8 @@ fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &
         Err(e) => {
             let event = match shared.failure() {
                 Some(failure) => AudioEvent::Interrupted { generation, at: pos, failure },
+                // Stopped, or skipped, while it waited: nothing to seek in any more.
+                None if shared.cancelled() => return,
                 None => AudioEvent::Error(format!("Seek failed: {e}")),
             };
             let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
@@ -2885,8 +2920,17 @@ impl Output {
         let capped = wanted != default_channels;
         let stereo_sink = if capped {
             std::num::NonZero::new(wanted)
-                .and_then(|n| DeviceSinkBuilder::from_device(device.clone()).ok().map(|b| b.with_channels(n)))
-                .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback().ok())
+                .and_then(|n| {
+                    #[cfg(target_os = "linux")]
+                    if let Ok(s) = DeviceSinkBuilder::from_device(device.clone())
+                        .and_then(|b| b.with_channels(n).with_buffer_size(rodio::cpal::BufferSize::Fixed(4096)).with_error_callback(on_error.clone()).open_sink_or_fallback())
+                    {
+                        return Some(s);
+                    }
+                    DeviceSinkBuilder::from_device(device.clone())
+                        .and_then(|b| b.with_channels(n).with_error_callback(on_error.clone()).open_sink_or_fallback())
+                        .ok()
+                })
                 .filter(|s| s.config().channel_count().get() == wanted)
         } else {
             None
@@ -2896,7 +2940,18 @@ impl Output {
         }
         let opened = match stereo_sink {
             Some(s) => Ok(s),
-            None => DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()),
+            None => {
+                #[cfg(target_os = "linux")]
+                {
+                    DeviceSinkBuilder::from_device(device.clone())
+                        .and_then(|b| b.with_buffer_size(rodio::cpal::BufferSize::Fixed(4096)).with_error_callback(on_error.clone()).open_sink_or_fallback())
+                        .or_else(|_| DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback())
+                }
+            }
         };
         let sink = match opened {
             Ok(s) => s,
@@ -5012,7 +5067,7 @@ fn run(
                 // file's seek reads may hit blocks already dropped behind the reader, which
                 // waits the same way. A speaker can stop pulling while doing network I/O.
                 // Those seeks rebuild off-thread too.
-                let in_place = seekable && shared.as_ref().is_none_or(|s| (!s.feed && !s.windowed()) || s.is_complete());
+                let in_place = seekable && shared.as_ref().is_none_or(|s| seeks_without_waiting(s));
                 if in_place && output.has_local_stream() && !output.seeking && player.try_seek(pos).is_ok() {
                     output.flush();
                     #[cfg(windows)]
@@ -5307,7 +5362,24 @@ fn run(
                 }
                 wake();
             }
-            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
+            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::VolumeBy { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
+                // The wheel's relative turn, resolved against the level this thread
+                // knows for the owner it was queued for; a speaker that connected
+                // since, or a retired one, leaves it nowhere to land.
+                let cmd = match cmd {
+                    AudioCmd::VolumeBy { by, speaker } => {
+                        let slider = status.volume.lock().unwrap();
+                        let level = match speaker {
+                            None => Some(slider.app),
+                            Some(target) => slider.speaker.as_ref().filter(|(generation, _)| *generation == target).map(|(_, level)| *level),
+                        };
+                        match level {
+                            Some(level) => AudioCmd::Volume { value: (level + by).clamp(0.0, 1.0), speaker, logarithmic: slider.logarithmic },
+                            None => AudioCmd::Refresh,
+                        }
+                    }
+                    cmd => cmd,
+                };
                 match cmd {
                     AudioCmd::LogVolume(on) => status.volume.lock().unwrap().set_curve(on),
                     AudioCmd::Volume { value, speaker, logarithmic } => {
@@ -6740,6 +6812,26 @@ mod tests {
     }
 
     #[test]
+    fn a_seek_waits_on_the_download_outside_the_devices_callback() {
+        let block = || bytes::Bytes::from_static(b"x");
+        // A windowed file (and a podcast feed's, which is one) reads at the new spot, so
+        // all of it has to be in memory before its seek can stay in the callback.
+        let big = Shared::new(crate::stream::WINDOWED_FROM + 1, 0, None, crate::stream::Format::Aac, None, false);
+        assert!(big.windowed() && !seeks_without_waiting(&big));
+        let mut i = 0;
+        while !big.is_complete() {
+            big.put_for_test(i, block());
+            i += 1;
+        }
+        assert!(seeks_without_waiting(&big));
+        let feed = Shared::feed(crate::stream::WINDOWED_FROM + 1, 0, false);
+        assert!(feed.windowed() && feed.feed && !seeks_without_waiting(&feed));
+        // A small file is never windowed: its decoder has read all of it already.
+        let small = Shared::new(1, 0, None, crate::stream::Format::Aac, None, false);
+        assert!(!small.windowed() && seeks_without_waiting(&small));
+    }
+
+    #[test]
     fn crossfade_ramps_mirror_each_other_and_end_the_fading_song() {
         use std::num::NonZero;
         // 1 kHz mono of full-scale samples: 1 ms = 1 sample.
@@ -7069,6 +7161,22 @@ mod tests {
         assert_eq!(slider.level(), 0.4);
         assert!(slider.edit(0.6, Some(2), false, Some(2)));
         assert_eq!(slider.level(), 0.6);
+    }
+
+    /// The tray wheel's turn is sent as a relative one, not as a level read off the
+    /// handle: `volume()` only reads what the audio thread committed, so two turns
+    /// accepted before it applied the first would otherwise land on the same level.
+    #[test]
+    fn the_wheels_turn_is_sent_as_by_not_as_the_committed_level() {
+        let (tx, rx) = unbounded();
+        let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
+        audio.status.volume.lock().unwrap().app = 0.5;
+        audio.volume_by(0.05);
+        audio.volume_by(0.05);
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv(), Ok(AudioCmd::VolumeBy { by, speaker: None }) if (by - 0.05).abs() < f32::EPSILON), "expected a relative volume turn for this computer's own volume");
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

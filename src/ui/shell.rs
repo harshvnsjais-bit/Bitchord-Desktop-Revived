@@ -95,6 +95,67 @@ pub fn base_color(app: &App) -> Color32 {
     app.look().solid()
 }
 
+/// Whether now playing's own background moves — the shader's drift, the music's
+/// swell of the art, the same two motions `browse_moves` judges for a page — so the
+/// view needs the full rate. A still one leaves its only mover the progress line's
+/// glide, which the browsing tier already paces at 10 (`App::update`).
+pub fn np_moves(app: &App) -> bool {
+    use crate::preset::BgMode;
+    if app.bg.is_none() || app.disable_blur {
+        return false;
+    }
+    let look = app.look();
+    let b = &look.background;
+    // Now playing's own mode, as its overlay paints it: Fullbleed shows the cover
+    // itself and never the shader, and only Kawarp of the shader's two modes drifts.
+    let mode = app.np_bg.unwrap_or(b.mode);
+    if !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic) {
+        return false;
+    }
+    // The clock the overlay paints with runs on the theme's own background mode,
+    // whatever the browse pages wear over it — `background` advances `bg_time` on
+    // `b.mode`, and `browse_moves` reads the same. The swell rides the art's zoom
+    // whatever the mode is.
+    let drifts = mode == BgMode::Kawarp && app.anim_bg && matches!(b.mode, BgMode::Kawarp | BgMode::CoverFullbleed) && b.speed > 0.0;
+    let swells = app.reactive_bg && b.reactive > 0.0;
+    (drifts || swells) && app.playing()
+}
+
+/// Whether the player island's frost must read the page at the frame's own pace
+/// instead of sampling it at the refresh: the background swelling with the music,
+/// which rides the beat; the 1.4 s crossfade to new art, whose eased tail would
+/// otherwise stand un-sampled on the frost once the repaints it asked for stop
+/// (`App::update`); and the page's own input-less motions — a shelf let go or an
+/// arrow's page-on gliding it, a thumbnail fading in (`widgets::page_moving`) —
+/// which land on a frame that asks for no repaint, whatever page is under the
+/// pill, flat fill or art. The background's drift is the other side of that
+/// judgement and is left out — it moves a few pixels a second, which the frost's
+/// own blur hides between samples (island_glass.rs).
+fn island_full_rate(app: &App) -> bool {
+    use crate::preset::BgMode;
+    if widgets::page_moving() {
+        return true;
+    }
+    let look = app.look();
+    let b = &look.background;
+    let mode = page_mode(look);
+    // As `background` paints it: both ride the art a page wears, over the shader's
+    // pass or its static art.
+    if !(app.bg.is_some()
+        && !app.disable_blur
+        && app.page_wears_art()
+        && matches!(mode, BgMode::Kawarp | BgMode::CoverFullbleed | BgMode::CoverStatic))
+    {
+        return false;
+    }
+    // The swell rides the art's zoom and only while a song plays into it; a Static
+    // page is still, so the swell doesn't move it either.
+    let swells = app.reactive_bg && b.reactive > 0.0 && mode != BgMode::CoverStatic && app.playing();
+    // The crossfade to new art eases over 1.4 s and finishes even while paused.
+    let fades = app.art_blend < 1.0;
+    swells || fades
+}
+
 pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Option<Rect>) {
     use crate::preset::BgMode;
     let dt = (now - app.last_frame).clamp(0.0, 0.1);
@@ -326,7 +387,27 @@ fn update_card(app: &mut App, ui: &mut Ui, icon_x: f32, a: f32, collapsed: bool,
         ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), theme::with_alpha(theme::text(), a));
         ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("BitChord {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
     }
-    if resp.clicked() && available {
+    let mut dismiss = false;
+    if a > 0.5 && widgets::pointer_on(&resp) {
+        let x = Rect::from_center_size(pos2(rect.right() - 15.0, rect.top() + 15.0), Vec2::splat(20.0));
+        let xr = named(ui.interact(x, resp.id.with("dismiss"), Sense::click()), tr!("window-dismiss"))
+            .on_hover_text(tr!("window-dismiss"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if xr.hovered() {
+            ui.painter().circle_filled(x.center(), 10.0, theme::glass(0.18));
+        }
+        icon_at(ui, x.center(), icon::X, 12.0, if xr.hovered() { theme::text() } else { theme::with_alpha(theme::text(), 0.72) });
+        dismiss |= xr.clicked();
+    }
+    glass::popup(widgets::right_click_menu(&resp), |ui| {
+        widgets::menu_body(ui, 150.0);
+        if widgets::menu_action(ui, Some(icon::X), tr!("window-dismiss")) {
+            dismiss = true;
+        }
+    });
+    if dismiss {
+        app.update_dismissed = Some(v.to_owned());
+    } else if resp.clicked() && available {
         app.notes_dialog = Some(super::notes::NotesDialog { version: v.to_owned(), ready: true });
     }
     resp.clicked() && !available
@@ -489,6 +570,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         Some(crate::update::State::Available { version, .. }) => (Some(version), true),
         _ => (None, false),
     };
+    let ready = ready.filter(|v| app.update_dismissed.as_deref() != Some(v.as_str()));
     // Settings' 42 pt row, 8 pt of clearance above it, the divider on top of that, then
     // the transfer card and the update's: the list ends above them rather than run under
     // them. Each card is 6 pt and the gap egui leaves below its row, then the card: the
@@ -1620,7 +1702,17 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // The island keeps its own glass (island_glass.rs), not the material system's: the
     // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
     // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted { app.island_glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
+    let glass = if frosted {
+        // A moving page (a shelf let go, an arrow's page-on, a thumbnail fading in)
+        // asks for its own frames while it runs, but not for the one after it lands
+        // — the frame that frosts the landing read in (island_glass.rs).
+        if widgets::page_moving() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        app.island_glass.prepare(ui, cap, !app.disable_blur, fill, island_full_rate(app))
+    } else {
+        None
+    };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
     if let Some(tex) = glass {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -2010,16 +2102,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         .on_hover_cursor(egui::CursorIcon::PointingHand);
         // Held, the star drains and the like goes only once the hold is done (see `ratings`).
         let gesture = super::ratings::like_gesture(ui, &base, heard.as_ref().map(|t| (t.id.clone(), app.generation)), liked, None);
-        // Named on hover like the bar's other buttons, but not over "hold to remove"; with
-        // how many like it, when that's the count for the version the heart rates.
-        let likes = app.playing_likes().filter(|_| heard.as_ref().is_some_and(|t| app.playing_id() == Some(t.id.as_str())));
-        let r = if gesture.hint {
-            base
-        } else if let Some(n) = likes {
-            base.on_hover_text(tr!("player-likes", shown = crate::i18n::count(n)))
-        } else {
-            base.on_hover_text(like_name)
-        };
+        let rated = heard.as_ref().filter(|t| app.playing_id() == Some(t.id.as_str())).map(|t| t.id.as_str()).unwrap_or("");
+        // What plays has its count already: screen readers get it without the pointer there.
+        let likes = app.playing_likes().filter(|_| !rated.is_empty()).map(super::ratings::likes_text);
+        super::ratings::likes_tip(&base, rated, Some(likes.as_deref().unwrap_or(like_name)), gesture.hint);
+        let r = base;
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         let pop = heard.as_ref().map_or(0.0, |t| theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3));
         let dim = if heard.is_some() { 1.0 } else { 0.4 };
@@ -2651,6 +2738,44 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
 }
 
+/// Up next's scroll area, for `n` songs and `extra` space among them. A new current song
+/// (`at`: its index and id), or a new queue, brings it to the top of the list, as far as the
+/// list can scroll. After a drop (see `queue_dropped`) the list stays where it is — the
+/// drop's own play of the song, `generation`, and never a later play of the same one.
+fn queue_area(ui: &Ui, salt: &str, at: (Option<usize>, Option<String>), generation: u64, n: usize, extra: f32) -> egui::ScrollArea {
+    let area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
+    let shown = egui::Id::unique(("queue-at", salt));
+    // Taken whether or not the place changed: it's for the drop just made, not a later one.
+    let dropped = ui.data_mut(|d| d.remove_temp::<(Option<String>, u64)>(queue_dropped_id(salt)));
+    if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() == Some(&at) {
+        return area;
+    }
+    let (h, view) = (widgets::ROW_H + ui.spacing().item_spacing.y, ui.available_height());
+    let row = at.0.unwrap_or(0) as f32 * h;
+    let stay = dropped.is_some_and(|(id, plays)| id == at.1 && plays == generation);
+    ui.data_mut(|d| d.insert_temp(shown, at));
+    if stay {
+        return area;
+    }
+    // Past the last song it would spring back up.
+    area.vertical_scroll_offset(row.min(n as f32 * h + extra - view).max(0.0))
+}
+
+/// A song was let go in Up next while `playing` (its id) plays as `generation`. The drop is
+/// done before the list is next built, and may give that song another place: the list stays
+/// put for that play of it then, while advancing to another entry of the same song — a new
+/// play — scrolls to it.
+fn queue_dropped(ui: &Ui, salt: &str, playing: Option<String>, generation: u64) {
+    ui.data_mut(|d| d.insert_temp(queue_dropped_id(salt), (playing, generation)));
+}
+
+fn queue_dropped_id(salt: &str) -> egui::Id {
+    egui::Id::unique(("queue-dropped", salt))
+}
+
+/// Room under the last song for the pick bar.
+const PICK_BAR_ROOM: f32 = 64.0;
+
 /// The whole queue, scrolled to the current song when it changes: the songs already
 /// played are above it. Shared by the drawer and now playing.
 /// `bar_inset`: the strip at the right that stays clear of the rows, where the panel's
@@ -2671,15 +2796,13 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
     playing_from(app, ui);
     widgets::check(ui, &mut app.autoplay, &tr!("ui-auto-similar"));
     ui.add_space(6.0);
-    // A new current song (or a new queue) brings it back to the top of the list.
-    let mut area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
-    let shown = egui::Id::unique(("queue-at", salt));
+    // A new current song (or a new queue) brings it back to the top of the list, as far
+    // as the list can scroll — unless a drop just moved it, which the list stays put for.
     let at = (app.queue.index, app.queue.current().map(|t| t.id.clone()));
-    if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() != Some(&at) {
-        ui.data_mut(|d| d.insert_temp(shown, at));
-        let h = widgets::ROW_H + ui.spacing().item_spacing.y;
-        area = area.vertical_scroll_offset(start as f32 * h);
-    }
+    let playing_id = at.1.clone();
+    // The pick bar's room under the last song.
+    let extra = if picking { PICK_BAR_ROOM } else { 0.0 };
+    let area = queue_area(ui, salt, at, app.generation, app.queue.tracks.len(), extra);
     // A pick made while picking goes on `sel` once the list is done with `app.queue`; the
     // click itself is read inside, where it's borrowed.
     let mut picked_click = None;
@@ -2695,19 +2818,27 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             let lists = &app.lists;
             let known: Vec<Option<std::sync::Arc<super::queue::Row>>> = (0..app.queue.tracks.len()).map(|i| app.queue.row(i)).collect();
             let own = |i: usize| known.get(i).cloned().flatten().filter(|r| editing && super::collections::own_row_in(lists, deleting.as_deref(), r).is_some());
+            // Read before the row's borrows take the app apart: a steered phone's
+            // queue is a mirror, a reorder there doesn't reach the phone, which
+            // restores the mirror on its next tick, so the drag grip stays off while
+            // steering — the drag would only look like it worked.
+            let steered = app.steered().is_some();
             let (queue, liked, acts, has_current, drag, sel, picked_click) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag, &app.queue.sel, &mut picked_click);
             let dur_w = widgets::list_dur_w(queue.iter());
-            // Songs can be dragged into another order, those played too, as in YouTube
-            // Music's queue, and songs dragged in from other lists land where they're let
-            // go; in a room only the host drives, that's the relay's to say. Not while
-            // picking: the picks go by place, so nothing moves.
+            // Songs can be dragged into another order, those played and the one playing
+            // too, as in YouTube Music's queue, and songs dragged in from other lists land
+            // where they're let go; in a room only the host drives, that's the relay's to
+            // say. Not while picking: the picks go by place, so nothing moves. A steered
+            // phone's mirror can't be reordered from here — its songs still drag out, to
+            // a playlist or Liked Music, like any list that can't change order.
             let (list, movable) = (egui::Id::unique(("queue", salt)), !app.jam.locked() && !picking);
+            let reorder = movable && !steered;
             let top = ui.cursor().top();
             // The whole queue: the songs already played stay above the one playing.
             widgets::visible_rows(ui, queue.len(), |ui, i| {
                 let t = &queue[i];
                 let current = i == start && has_current;
-                if movable && !current {
+                if movable {
                     row_drag::grip(ui, drag, list, i, t);
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
@@ -2738,15 +2869,27 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 }
             });
             let rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced: None };
-            if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
-                acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id });
+            if reorder {
+                if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
+                    queue_dropped(ui, salt, playing_id.clone(), app.generation);
+                    acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id });
+                }
+            } else {
+                // The steered phone's mirror keeps its order from the phone: no reorder
+                // indicator and no move of its own — the held song only carries out to
+                // wherever takes dragged songs (row_drag::carry). This also finishes a
+                // drag begun before the queue stopped being movable (a jam host locking
+                // control mid-drag): it ends on release instead of lingering over the
+                // rows, and never issues a QueueMove of its own.
+                row_drag::carry(ui, drag, list);
             }
             if movable && let Some((gap, track)) = row_drag::receive(ui, drag, list, rows) {
+                queue_dropped(ui, salt, playing_id.clone(), app.generation);
                 acts.push(Action::QueueInsert { gap, track });
             }
             // Room under the last song for the pick bar, so it scrolls clear of the bar.
             if picking {
-                ui.add_space(64.0);
+                ui.add_space(PICK_BAR_ROOM);
             }
         });
     });
@@ -2918,7 +3061,70 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_GUTTER, QUEUE_W, cover_play_rect, held_centre, load_queue_w};
+    use super::{BAR_GUTTER, PICK_BAR_ROOM, QUEUE_W, cover_play_rect, held_centre, load_queue_w, queue_area};
+    use super::widgets;
+
+    /// Up next with `n` songs, a frame for each current song in `playing`: the scroll offset
+    /// each frame drew its rows at, in rows.
+    fn queue_offsets(n: usize, playing: &[usize]) -> Vec<f32> {
+        let frames: Vec<_> = playing.iter().map(|&i| (i, i, i as u64, false)).collect();
+        queue_offsets_dropping(n, &frames)
+    }
+
+    /// The same, a frame for each (place, song, the play of it, whether a song is dropped
+    /// in the list).
+    fn queue_offsets_dropping(n: usize, frames: &[(usize, usize, u64, bool)]) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 600.0));
+        let mut drawn = Vec::new();
+        for (frame, &(i, song, play, drop)) in frames.iter().enumerate() {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(frame as f64 / 60.0), ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let h = widgets::ROW_H + ui.spacing().item_spacing.y;
+                let area = queue_area(ui, "test", (Some(i), Some(song.to_string())), play, n, 0.0);
+                let view = ui.cursor().top();
+                area.show(ui, |ui| {
+                    drawn.push((view - ui.cursor().top()) / h);
+                    widgets::visible_rows(ui, n, |ui, _| {
+                        ui.allocate_space(egui::vec2(100.0, h - ui.spacing().item_spacing.y));
+                    });
+                    if drop {
+                        super::queue_dropped(ui, "test", Some(song.to_string()), play);
+                    }
+                });
+            })
+            .textures_delta
+            .clear();
+        }
+        drawn
+    }
+
+    /// At the queue's end there's nothing to scroll past: Up next is drawn where it stays,
+    /// not past its last song and back.
+    #[test]
+    fn up_next_never_scrolls_past_its_last_song() {
+        let at = queue_offsets(30, &[0, 0, 29, 29, 29, 29]);
+        assert!(at[2] < 29.0 && at[2..].iter().all(|o| (o - at[2]).abs() < 0.01), "{at:?}");
+        // Fewer songs than fit: it never moves.
+        assert_eq!(queue_offsets(3, &[0, 1, 1, 2, 2]), [0.0; 5]);
+    }
+
+    /// A song dropped in Up next can give the one playing another place: the list stays where
+    /// it is. Any other change still brings the song playing to the top.
+    #[test]
+    fn up_next_stays_put_for_a_drop_only() {
+        // Song 5 plays; a drop moves it to 8, and it stays put in the frames after too.
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, false), (5, 5, 7, true), (8, 5, 7, false), (8, 5, 7, false)]), [5.0; 4]);
+        // The next song after that scrolls, and so does the same song elsewhere without a drop.
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, true), (8, 5, 7, false), (9, 9, 8, false), (2, 9, 8, false)]), [5.0, 5.0, 9.0, 2.0]);
+        // The drop left the song playing where it was: what changes later isn't its doing.
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, true), (5, 5, 7, false), (8, 5, 7, false)]), [5.0, 5.0, 8.0]);
+        // Another song started just as one was dropped.
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, true), (6, 6, 8, false)]), [5.0, 6.0]);
+        // The queue held the same song twice, and playback moved on to its other entry:
+        // a new play of it, which the drop's stay-put isn't for.
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, false), (5, 5, 7, true), (6, 5, 8, false)]), [5.0, 5.0, 6.0]);
+    }
 
     /// Up next starts at its own width; saved, it stays between its narrowest and widest.
     #[test]

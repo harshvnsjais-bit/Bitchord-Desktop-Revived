@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-const BLOCK: u64 = 256 * 1024;
+const BLOCK: u64 = 512 * 1024;
 /// The first block is smaller: a decoder opens after a few hundred bytes, so playback
 /// waits on this one alone, and it still holds seconds of audio while the next arrive.
 const FIRST: u64 = 64 * 1024;
-const WORKERS: usize = 4;
+const WORKERS: usize = 3;
 const DASH_WORKERS: usize = 2;
 /// Tries per block before the download gives up, waiting a little longer each time
 /// (about half a minute in all): long enough to ride out a dropped connection.
@@ -420,6 +420,12 @@ impl Shared {
         Some(out)
     }
 
+    /// A test fills a block by index, the way the download does.
+    #[cfg(test)]
+    pub fn put_for_test(&self, idx: usize, data: Bytes) {
+        self.put(idx, data)
+    }
+
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
         self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
@@ -591,7 +597,9 @@ impl Shared {
             }
         }
         if inner.windowed && !inner.wants.is_empty() {
-            for i in 0..inner.blocks.len() {
+            // The first stays: a seek's new decoder opens on it, and shouldn't have to fetch it
+            // again. (Not a segmented stream's: those can be large.)
+            for i in usize::from(self.segments.is_none())..inner.blocks.len() {
                 if inner.blocks[i].is_some() && !inner.in_window(i) {
                     inner.blocks[i] = None;
                 }

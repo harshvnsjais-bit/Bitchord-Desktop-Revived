@@ -760,6 +760,11 @@ fn steady_url_for(ctx: &egui::Context, base: &str, px: u32, wide: bool) -> Strin
     }
 }
 
+/// The note on a cover's empty panel when there is no cover to draw.
+pub fn cover_note(ui: &Ui, rect: Rect) {
+    icon_at(ui, rect.center(), icon::MUSIC, rect.width().min(rect.height()) * 0.3, theme::text_faint());
+}
+
 /// Paint a cover image (square-cropped, CDN-resized) with a placeholder underneath.
 pub fn paint_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
     let px = (rect.width() * ui.ctx().pixels_per_point()) as u32;
@@ -773,7 +778,10 @@ pub fn paint_preview_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], side: f32, rad
     use std::f32::consts::FRAC_PI_2;
     let ppp = ui.ctx().pixels_per_point();
     let px = fetch_px((side * ppp) as u32);
-    let Some(thumb) = pick_thumb(thumbs, px.min(544)) else { return };
+    let Some(thumb) = pick_thumb(thumbs, px.min(544)) else {
+        paint_cover_px(ui, rect, thumbs, radius, 1.0, px);
+        return;
+    };
     let url = steady_url(ui.ctx(), &thumb.url, px);
     let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url.as_str()).load_for_size(ui.ctx(), rect.size()) else {
         paint_cover_px(ui, rect, thumbs, radius, 1.0, px);
@@ -1001,6 +1009,10 @@ fn file_cover(ui: &Ui, t: &Track, px: u32) -> Option<(egui::load::SizedTexture, 
 /// [`file_cover`] where the song's own cover is drawn from `url`, `px` across: for the
 /// covers that pick theirs another way. `None` for a song that has none to fetch.
 pub fn file_cover_for(ui: &Ui, t: &Track, url: Option<&str>, px: u32) -> Option<(egui::load::SizedTexture, Rect)> {
+    // Covers hidden: a downloaded song's file cover is a cover too, so it goes the same way.
+    if crate::covers::hidden() {
+        return None;
+    }
     let ctx = ui.ctx();
     let failed = match url {
         Some(url) => {
@@ -1051,13 +1063,7 @@ pub fn paint_when_ready(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect) {
 
 /// Paint the cover cropped to fill `rect` (any aspect), tinted, for full-bleed backdrops.
 pub fn paint_cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], tint: Color32) {
-    cover_fill(ui, rect, thumbs, None, tint);
-}
-
-/// [`paint_cover_fill`] for a song: the cover in its file when its own can't be fetched,
-/// like [`paint_song_cover`].
-pub fn paint_song_cover_fill(ui: &Ui, rect: Rect, t: &Track, tint: Color32) {
-    cover_fill(ui, rect, &t.thumbs, Some(t), tint);
+    cover_fill(ui, rect, 0.0, thumbs, None, tint);
 }
 
 /// The middle of the cover at `url` filling `rect`, whatever its shape, fetched `px` wide:
@@ -1067,15 +1073,26 @@ pub fn paint_cover_slice(ui: &Ui, url: &str, rect: Rect, radius: f32, px: u32, t
     paint_remote_uv_for(ui, &url, rect, radius, tint, |size| fill_uv(file_cover_uv(size), rect.size()));
 }
 
-fn cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], song: Option<&Track>, tint: Color32) {
+/// [`paint_cover_fill`] for a song: the cover in its file when its own can't be fetched,
+/// like [`paint_song_cover`].
+pub fn paint_song_cover_fill(ui: &Ui, rect: Rect, t: &Track, tint: Color32) {
+    cover_fill(ui, rect, 0.0, &t.thumbs, Some(t), tint);
+}
+
+/// [`paint_song_cover_fill`], with rounded corners.
+pub fn paint_song_cover_fill_rounded(ui: &Ui, rect: Rect, radius: f32, t: &Track, tint: Color32) {
+    cover_fill(ui, rect, radius, &t.thumbs, Some(t), tint);
+}
+
+fn cover_fill(ui: &Ui, rect: Rect, radius: f32, thumbs: &[Thumb], song: Option<&Track>, tint: Color32) {
     let ppp = ui.ctx().pixels_per_point();
     let px = fetch_px((rect.width().max(rect.height()) * ppp) as u32).clamp(200, 1200);
     let thumb = pick_thumb(thumbs, px);
     let url = thumb.map(|t| steady_url(ui.ctx(), &t.url, px));
     if let Some((texture, uv)) = song.and_then(|song| file_cover_for(ui, song, url.as_deref(), px)) {
-        egui::Image::from_texture(texture).uv(fill_uv(uv, rect.size())).tint(tint).paint_at(ui, rect);
+        egui::Image::from_texture(texture).uv(fill_uv(uv, rect.size())).corner_radius(radius).tint(tint).paint_at(ui, rect);
     } else if let (Some(t), Some(url)) = (thumb, url) {
-        paint_remote(ui, &url, rect, 0.0, fill_uv(t.square_uv(), rect.size()), tint);
+        paint_remote(ui, &url, rect, radius, fill_uv(t.square_uv(), rect.size()), tint);
     }
 }
 
@@ -1127,7 +1144,12 @@ pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, t: &Track, angl
         shown_file_cover(ui, site, t, uv, texture);
         return;
     }
-    let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else { return };
+    let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else {
+        if crate::covers::hidden() {
+            cover_note(ui, Rect::from_center_size(center, Vec2::splat(r * 2.0)));
+        }
+        return;
+    };
     let url = steady_url(ui.ctx(), &thumb.url, px);
     let ready = matches!(egui::Image::new(&url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)), Ok(egui::load::TexturePoll::Ready { .. }));
     let uv = thumb.square_uv();
@@ -2390,9 +2412,17 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     // Picking: the cover (left 54 px) plays, the rest of the row picks.
     let hit_left = if o.pick && o.number.is_none() { rect.left() + 54.0 } else { rect.left() };
     let hit_rect = Rect::from_min_max(pos2(hit_left, rect.top()), pos2(rect.right() - 42.0, rect.bottom()));
-    let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
-    // Not while something's being dragged over it: only the drop place should show.
-    let hovered = pointer_on(&base) && ui.ctx().dragged_id().is_none();
+    // While dragging, only the drop place should show. Not from the press: the row's drag
+    // grip counts as dragged from then, which would flash the row (and its cursor) off
+    // before its click landed.
+    let hovered = pointer_on(&base) && (ui.ctx().dragged_id().is_none() || !ui.input(|i| i.pointer.is_decidedly_dragging()));
+    let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit));
+    // Keep the pointing-hand cursor during a press before a drag actually starts: the row's
+    // drag grip (`Sense::DRAG`) steals `hovered()` on mouse-down, which otherwise flashes the
+    // cursor back to the default arrow on click or right-click. Not on a song that can't play.
+    if resp.enabled() && (resp.hovered() || (hovered && pointer_on(&resp))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let h = theme::anim_bool(ui.ctx(), base.id.with("h"), hovered, 0.15);
     if h > 0.0 || o.current {
         let a = if o.current { 0.07 + 0.05 * h } else { 0.07 * h };
@@ -2543,6 +2573,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         let slot = Rect::from_center_size(pos2(right - dur_w - rating_w + rating_w / 2.0, cy), Vec2::splat(26.0));
         let button = named(ui.interact(slot, base.id.with("rating"), Sense::click()), label).on_hover_cursor(egui::CursorIcon::PointingHand);
         let gesture = super::ratings::like_gesture(ui, &button, &t.id, rating == SongRating::Like, None);
+        super::ratings::likes_tip(&button, &t.id, None, gesture.hint);
         let highlighted = button.hovered() || button.has_focus();
         if rating != SongRating::Indifferent || highlighted {
             let ink = if highlighted { theme::text() } else { theme::text_dim() };
@@ -2734,12 +2765,19 @@ impl<'a> HeaderButton<'a> {
 pub fn shelf_header_buttons(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool, buttons: &[HeaderButton], hide: Option<&mut bool>) -> (bool, bool, bool, Option<usize>) {
     let mut res = (false, false, false, None);
     let arrow_size = 18.0;
+    let look = &crate::preset::active().app;
+    // With nowhere to scroll, the arrows leave the edge to the buttons.
+    let arrows = arrows.filter(|&(left, right)| left || right || buttons.is_empty());
     ui.add_space(30.0);
     ui.horizontal(|ui| {
         if let Some(url) = strap_thumb {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 17.0, theme::glass(0.1));
-            paint_remote(ui, url, r, 17.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if crate::covers::hidden() {
+                cover_note(ui, r);
+            } else {
+                paint_remote(ui, url, r, 17.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
             ui.add_space(4.0);
         }
         // The buttons' room is kept free, so a long title wraps before it: each icon
@@ -3038,8 +3076,15 @@ fn h_scroll_with<R>(ui: &mut Ui, id: &str, nudge: i32, full: f32, content_width:
     } else if let Some(t) = target.or(coast) {
         let v = ui.ctx().animate_value_with_time(anim_id, t, 0.35 * theme::speed());
         area = area.horizontal_scroll_offset(v);
+        // The glide's frames carry no input event either; the frost under the island
+        // reads them at full rate while the glide lasts (shell.rs).
+        page_in_motion(std::time::Duration::from_millis(50));
         if (v - t).abs() < 0.5 {
             stop_glide(ui.ctx());
+            // The glide lands on this frame, which asks for no repaint of its own:
+            // arm the motion long enough for the read it needs and the frame that
+            // frosts it in, however late this one came (shell.rs).
+            page_in_motion(std::time::Duration::from_millis(150));
         }
     }
     let out = area.show(ui, |ui| ui.horizontal_top(|ui| {
@@ -3066,6 +3111,31 @@ enum ShelfDrag {
     Idle,
     Move(f32),
     Coast(f32),
+}
+
+/// The instant the page's running motion ends, if one is: a shelf let go (its flick
+/// coasting the page) or an arrow's page-on gliding it, a thumbnail fading in —
+/// anything that moves the page under the player island through frames that carry
+/// no input event, so the island's frost would sample it only at its refresh pace
+/// and could miss the frame the motion lands on. The page sets it while it moves;
+/// `shell::island_full_rate` reads those frames at full rate and
+/// `shell::player_bar` keeps a frame coming until the landing read is frosted in
+/// (island_glass.rs).
+static PAGE_MOTION: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// The page moves — a shelf's coast or page-on, a thumbnail's fade — for `dur` from
+/// now. A longer one already running stands: a shelf's arrows can page on while its
+/// flick still coasts, and the shorter refresh must not end the other's full rate.
+pub fn page_in_motion(dur: std::time::Duration) {
+    let end = std::time::Instant::now() + dur;
+    let mut motion = PAGE_MOTION.lock().unwrap();
+    *motion = (*motion).max(Some(end));
+}
+
+/// Whether the page moves now, under the player island, with no input event to
+/// show for it.
+pub fn page_moving() -> bool {
+    PAGE_MOTION.lock().unwrap().is_some_and(|end| std::time::Instant::now() < end)
 }
 
 /// A drag on a shelf. A finger, once it has gone a few points, scrolls only the way it
@@ -3117,6 +3187,8 @@ fn shelf_drag(ui: &Ui, resp: &Response, state_id: egui::Id) -> ShelfDrag {
                 out = ShelfDrag::Coast(speed + ui.input(|i| i.pointer.delta().x));
             } else if speed.abs() > 1.0 {
                 ui.scroll_with_delta_animation(vec2(0.0, speed), ScrollAnimation::duration(0.6));
+                // The coast's frames — its landing one too, however late a stall makes
+                // it — arm the frost through the page's own scroll (pages.rs).
             }
         }
         (moved, axis) = (Vec2::ZERO, None);
@@ -3154,8 +3226,21 @@ fn paint_remote_uv_for(ui: &Ui, url: &str, rect: Rect, radius: f32, tint: Color3
             // Fade only what was seen loading; Some(None) = waiting, Some(Some(t)) = fading since t.
             let a = match ctx.data(|d| d.get_temp::<Option<f64>>(id)) {
                 Some(Some(t0)) if now - t0 < FADE => ((now - t0) / FADE) as f32,
+                // The fade's landing frame, at full strength for the first time: arm
+                // the page's motion long enough for the read this frame needs and the
+                // one after it that frosts the read in, however late this frame came
+                // (shell.rs).
+                Some(Some(_)) => {
+                    ctx.data_mut(|d| d.remove_temp::<Option<f64>>(id));
+                    page_in_motion(std::time::Duration::from_millis(150));
+                    1.0
+                }
                 Some(None) => {
                     ctx.data_mut(|d| d.insert_temp(id, Some(now)));
+                    // The fade runs under the player island through frames with no
+                    // input event in them, wherever on the page the thumbnail sits:
+                    // the frost reads them at full rate until it lands (shell.rs).
+                    page_in_motion(std::time::Duration::from_secs_f32(FADE as f32 + 0.1));
                     0.0
                 }
                 _ => 1.0,
@@ -3936,10 +4021,15 @@ mod shelf_header_tests {
     /// `buttons` in the heading of a page `width` wide: which was clicked,
     /// where each is, and where the cards start.
     fn header(ctx: &egui::Context, width: f32, buttons: &[HeaderButton], events: Vec<Event>) -> (Option<usize>, Vec<Rect>, f32) {
+        header_scrolling(ctx, width, (false, true), buttons, events)
+    }
+
+    /// [`header`], its shelf scrolling left and right as `arrows` say.
+    fn header_scrolling(ctx: &egui::Context, width: f32, arrows: (bool, bool), buttons: &[HeaderButton], events: Vec<Event>) -> (Option<usize>, Vec<Rect>, f32) {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))), events, ..Default::default() };
         let (mut clicked, mut below) = (None, 0.0);
         let mut out = ctx.run_ui(raw, |ui| {
-            clicked = shelf_header_buttons(ui, "From your library", None, None, Some((false, true)), false, buttons, None).3;
+            clicked = shelf_header_buttons(ui, "From your library", None, None, Some(arrows), false, buttons, None).3;
             below = ui.cursor().top();
         });
         out.textures_delta.clear();
@@ -3949,6 +4039,19 @@ mod shelf_header_tests {
             Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
         });
         (clicked, rects.collect(), below)
+    }
+
+    #[test]
+    fn a_shelf_with_nowhere_to_scroll_has_its_button_at_the_edge() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let buttons = [HeaderButton::new("Show all")];
+        let right = |arrows| header_scrolling(&ctx, 900.0, arrows, &buttons, vec![]).1[0].right();
+        let edge = right((false, false));
+        assert!((899.0..=900.0).contains(&edge), "{edge}");
+        // Left of the arrows, once there are any.
+        assert!(right((false, true)) < edge - 60.0);
+        assert_eq!(right((true, false)), right((false, true)));
     }
 
     #[test]
@@ -4379,6 +4482,53 @@ mod double_click_tests {
         q.click(2, RowPick::Toggle);
         q.click(2, RowPick::Toggle);
         assert!(q.rows.is_empty() && q.on);
+    }
+}
+
+#[cfg(test)]
+mod row_cursor_tests {
+    use egui::{CursorIcon, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    use super::{double_click_tests::opts, track_row};
+    use crate::model::Track;
+
+    /// The cursor asked for in a frame with one song row that can be dragged, and played if
+    /// `plays`.
+    fn frame(ctx: &egui::Context, time: &mut f64, plays: bool, events: Vec<Event>) -> CursorIcon {
+        *time += 0.02;
+        let track = Track { id: "t1".into(), title: "Song".into(), ..Track::default() };
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), time: Some(*time), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            super::super::row_drag::grip(ui, &mut None, egui::Id::unique("list"), 0, &track);
+            ui.add_enabled_ui(plays, |ui| track_row(ui, &track, &opts(None), &mut Vec::new()));
+        });
+        output.textures_delta.clear();
+        output.platform_output.cursor_icon
+    }
+
+    fn press(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn a_press_on_a_row_keeps_the_hand() {
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            let (ctx, mut time, at) = (egui::Context::default(), 0.0, Pos2::new(200.0, 30.0));
+            frame(&ctx, &mut time, true, vec![Event::PointerMoved(at)]);
+            assert_eq!(frame(&ctx, &mut time, true, vec![]), CursorIcon::PointingHand, "over the row");
+            for events in [vec![press(at, button, true)], vec![], vec![press(at, button, false)], vec![]] {
+                assert_eq!(frame(&ctx, &mut time, true, events), CursorIcon::PointingHand, "{button:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_cant_play_gets_no_hand() {
+        let (ctx, mut time, at) = (egui::Context::default(), 0.0, Pos2::new(200.0, 30.0));
+        frame(&ctx, &mut time, false, vec![Event::PointerMoved(at)]);
+        for events in [vec![], vec![press(at, PointerButton::Primary, true)], vec![], vec![press(at, PointerButton::Primary, false)]] {
+            assert_ne!(frame(&ctx, &mut time, false, events), CursorIcon::PointingHand);
+        }
     }
 }
 

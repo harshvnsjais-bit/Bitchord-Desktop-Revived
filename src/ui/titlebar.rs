@@ -468,19 +468,45 @@ pub fn drag_area(ui: &Ui, rect: Rect, id: &str) {
     }
 }
 
+/// The mini player's background, wherever a widget (a button) was under `pos` at the press:
+/// the strip is the topmost clickable or draggable thing there.
+fn mini_background_at(ctx: &egui::Context, strip: &egui::Response, pos: Pos2) -> bool {
+    ctx.layer_id_at(pos) == Some(strip.layer_id) && ctx.viewport(|v| {
+        v.prev_pass.widgets.get_layer(strip.layer_id)
+            .filter(|w| w.enabled && (w.sense.senses_click() || w.sense.senses_drag()) && w.interact_rect.contains(pos))
+            .last()
+            .is_some_and(|w| w.id == strip.id)
+    })
+}
+
 /// [`drag_area`] without the double-click, with or without the system's frame (the mini
 /// player moves by its background everywhere): the response, for the caller's double-click.
 pub fn drag_strip(ui: &Ui, rect: Rect, id: &str) -> egui::Response {
     let resp = ui.interact(rect, Id::unique(("titlebar-drag", id)), Sense::CLICK);
     let pressed_here = resp.id.with("pressed");
-    let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
+    let (pressed, down, dragging, press) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging(), i.pointer.press_origin()));
+    // A quick drag can cross the click threshold in the very frame of the press. egui
+    // has already cleared the click target then. Check what was under the press, not
+    // where the pointer has since moved (possibly over a button).
+    let quick_drag = id == "mini" && pressed && down && ui.input(|i| !i.pointer.could_any_button_be_click());
     if pressed {
-        let here = resp.is_pointer_button_down_on();
+        let here = if quick_drag {
+            resp.enabled() && press.is_some_and(|p| mini_background_at(ui.ctx(), &resp, p))
+        } else {
+            resp.is_pointer_button_down_on()
+        };
         ui.ctx().data_mut(|d| d.insert_temp(pressed_here, here));
     } else if !down {
         ui.ctx().data_mut(|d| d.remove::<bool>(pressed_here));
     }
-    if !resp.double_clicked() && down && dragging && ui.ctx().data_mut(|d| d.remove_temp::<bool>(pressed_here)).unwrap_or(false) {
+    if !resp.double_clicked() && down && (dragging || quick_drag) && ui.ctx().data_mut(|d| d.remove_temp::<bool>(pressed_here)).unwrap_or(false) {
+        // egui-winit skips StartDrag for an unfocused window. The mini player
+        // deliberately leaves the other app in front, even on a click.
+        #[cfg(target_os = "macos")]
+        if !ui.input(|i| i.focused) {
+            mac::drag_unfocused();
+            return resp;
+        }
         // Once: the system moves the window until the button is let go.
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
@@ -749,6 +775,15 @@ mod mac {
         view.window()
     }
 
+    pub fn drag_unfocused() {
+        let Some(window) = main_window() else { return };
+        if let Some(event) = window.currentEvent()
+            && event.r#type() == objc2_app_kit::NSEventType::LeftMouseDragged
+        {
+            window.performWindowDragWithEvent(&event);
+        }
+    }
+
     /// Keep AppKit's rounded frame while the mini player fills the title bar.
     pub fn set_mini(mini: bool) {
         let Some(window) = main_window() else { return };
@@ -758,6 +793,10 @@ mod mac {
         if mask != window.styleMask() {
             set_mask(&window, mask);
         }
+        // With another app in front, AppKit takes presses in the transparent
+        // title bar for dragging before the mini player's buttons see them.
+        // Let drag_strip start the move only on the background.
+        window.setMovable(!mini);
         window.setTitlebarAppearsTransparent(inset);
         window.setTitleVisibility(if inset { NSWindowTitleVisibility::Hidden } else { NSWindowTitleVisibility::Visible });
         if macos_major() < 26 {
@@ -964,6 +1003,13 @@ mod frame {
         }
     }
 
+    /// Whether Windows should skip painting the classic frame for `msg` (either while clipped
+    /// to the mini player's pill shape, or while borderless full screen has dropped `WS_CAPTION`
+    /// whatever the `drop_caption` choice is).
+    fn suppress_frame_draw(msg: u32, fullscreen: bool, shaped: impl FnOnce() -> bool) -> bool {
+        matches!(msg, WM_NCACTIVATE | WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME | WM_SETTEXT | WM_SETICON) && (fullscreen || shaped())
+    }
+
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
         // SAFETY: called by Windows with the window's own message; for WM_NCCALCSIZE with
         // wparam set, lparam points at an NCCALCSIZE_PARAMS; for WM_STYLECHANGING, at a
@@ -1006,11 +1052,12 @@ mod frame {
                     return LRESULT(1);
                 }
             }
-            // Clipped to a shape (the mini player's pill), the window's frame is no longer
-            // the desktop's to draw but Windows' own, which draws an old-style title bar
-            // over the app until its next frame: as the shape changes, on activation, and
-            // for a new title or icon. None of it is drawn, as for the frameless window above.
-            if matches!(msg, WM_NCACTIVATE | WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME | WM_SETTEXT | WM_SETICON) && GetWindowRgnBox(hwnd, &mut RECT::default()).0 != 0 {
+            // Clipped to a shape (the mini player's pill) or in borderless full screen (which
+            // removes `WS_CAPTION` whatever the `drop_caption` choice is), the window's frame
+            // is no longer the desktop's to draw but Windows' own, which draws an old-style title
+            // bar over the app on activation (e.g. refocusing from another monitor) and for a new
+            // title or icon. None of it is drawn, as for the frameless window above.
+            if suppress_frame_draw(msg, crate::fullscreen::active(), || GetWindowRgnBox(hwnd, &mut RECT::default()).0 != 0) {
                 match msg {
                     WM_NCACTIVATE => {
                         DefSubclassProc(hwnd, msg, wparam, LPARAM(-1));
@@ -1146,6 +1193,21 @@ mod frame {
             fit(&mut pos, WORK);
             assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (0, -1440, 2560, 1392));
             assert_eq!(pos.flags, SWP_NOZORDER);
+        }
+
+        #[test]
+        fn fullscreen_and_shaped_windows_suppress_classic_frame_messages() {
+            use windows::Win32::UI::WindowsAndMessaging::{WM_ACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WM_SETICON, WM_SETTEXT};
+            use super::{WM_NCUAHDRAWCAPTION, WM_NCUAHDRAWFRAME, suppress_frame_draw};
+
+            for msg in [WM_NCACTIVATE, WM_NCPAINT, WM_NCUAHDRAWCAPTION, WM_NCUAHDRAWFRAME, WM_SETTEXT, WM_SETICON] {
+                assert!(suppress_frame_draw(msg, true, || false), "fullscreen should suppress msg {msg:#x}");
+                assert!(suppress_frame_draw(msg, false, || true), "shaped window should suppress msg {msg:#x}");
+                assert!(!suppress_frame_draw(msg, false, || false), "normal window should not suppress msg {msg:#x}");
+            }
+            // Short-circuits the region query while in full screen.
+            assert!(suppress_frame_draw(WM_NCACTIVATE, true, || panic!("shaped check should not run in fullscreen")));
+            assert!(!suppress_frame_draw(WM_ACTIVATE, true, || true));
         }
 
         /// A resize alone doesn't move the window, to that monitor or any other.

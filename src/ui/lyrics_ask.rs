@@ -10,7 +10,7 @@ use crate::model::Track;
 
 /// How long a song is heard, its lyrics nowhere on screen, before they're asked for
 /// anyway. Paused or buffering doesn't count.
-pub const SETTLE: Duration = Duration::from_millis(2500);
+pub const SETTLE: Duration = Duration::from_millis(1800);
 
 /// An asked-for song's lyrics that haven't come yet are on their way for this long: the
 /// same song wanted again meanwhile (its song version turned out to be itself, say) isn't

@@ -70,8 +70,8 @@ fn needs_extras(lyrics: &Lyrics, target: &str, romanize: bool, translate: bool) 
 /// each is asked for once.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ExtrasAsked {
-    /// Video ID, source key and target language.
-    lyrics: (String, String, String),
+    /// Video ID, source key, requested target language, and optional fallback language.
+    lyrics: (String, String, String, Option<String>),
     roman: bool,
     translate: bool,
 }
@@ -80,7 +80,7 @@ pub(super) struct ExtrasAsked {
 /// `None`: what's settled already covers them. Otherwise what's settled after this check,
 /// and whether to send a request; `needs` says whether any line is missing one. A request
 /// always brings romanization, and its answer replaces the extras in hand.
-fn plan_extras(asked: Option<&ExtrasAsked>, lyrics: (String, String, String), roman: bool, translate: bool, needs: impl FnOnce() -> bool) -> Option<(ExtrasAsked, bool)> {
+fn plan_extras(asked: Option<&ExtrasAsked>, lyrics: (String, String, String, Option<String>), roman: bool, translate: bool, needs: impl FnOnce() -> bool) -> Option<(ExtrasAsked, bool)> {
     let kept = asked.filter(|a| a.lyrics == lyrics);
     // Translations in hand while they're off are just not shown.
     if kept.is_some_and(|a| (a.roman || !roman) && (a.translate || !translate)) {
@@ -160,6 +160,11 @@ impl App {
         self.lyrics.is_some() && self.lyric_choice().is_none()
     }
 
+    /// The lyrics' own language stays when it's on the skip list, like translation's.
+    pub(super) fn romanize_lyrics(&self, lyrics: &Lyrics) -> bool {
+        self.show_roman && !self.lyric_prefs.skips_romanization(lyrics.language.as_deref())
+    }
+
     /// Ask for romanization/translation of the shown source once, when they're switched on
     /// and some line needs one the lyrics don't ship.
     pub(super) fn request_lyric_extras(&mut self) {
@@ -168,10 +173,12 @@ impl App {
         }
         let Some(l) = self.lyric_choice() else { return };
         let Some((id, _)) = &self.lyrics else { return };
-        let target = self.lyric_prefs.target.clone();
+        let target = self.lyric_prefs.target_for(l.language.as_deref()).to_owned();
+        let romanize = self.romanize_lyrics(l);
         let translate = self.show_trans && !self.lyric_prefs.skips_translation(l.language.as_deref());
-        let lyrics = (id.clone(), l.provider.key().to_owned(), target.clone());
-        let Some((asked, send)) = plan_extras(self.extras_asked.as_ref(), lyrics, self.show_roman, translate, || needs_extras(l, &target, self.show_roman, translate)) else {
+        let fallback_target = self.lyric_prefs.fallback_for(l.language.as_deref()).map(str::to_owned);
+        let lyrics = (id.clone(), l.provider.key().to_owned(), target.clone(), fallback_target.clone());
+        let Some((asked, send)) = plan_extras(self.extras_asked.as_ref(), lyrics, romanize, translate, || needs_extras(l, &target, romanize, translate)) else {
             return;
         };
         let generation = self.lyrics_extras_gen + 1;
@@ -181,6 +188,7 @@ impl App {
             lines: l.lines.iter().map(|x| if x.instrumental { String::new() } else { x.text.clone() }).collect(),
             lang: l.language.clone(),
             target,
+            fallback_target,
             translate,
             generation,
         });
@@ -449,8 +457,36 @@ impl App {
             return;
         }
         // Asked for without a cover too: the answer takes the song before's colours away.
-        let (key, url) = (track.id.clone(), backend::art_uri(track));
+        // With covers hidden it's asked for without a URL, which answers at once with none,
+        // so the backdrop and accent fall back to the theme's own colours.
+        let url = if crate::covers::hidden() { None } else { backend::art_uri(track) };
+        let key = track.id.clone();
         self.backend.request(Req::Art { key, url });
+    }
+
+    /// Hide cover art was switched: what's playing follows at once. The background and
+    /// accent, and the system's media controls, all lose the cover, or get it back.
+    pub(super) fn covers_switched(&mut self) {
+        crate::covers::set_hidden(self.hide_covers);
+        self.art_key = None;
+        if crate::covers::hidden() {
+            // An Automix hold discards the art answer: the hidden state's colours apply
+            // now, and the palette it replaces is kept for the toggle back.
+            self.hidden_art = self.track_art.take();
+            self.track_art = Some(crate::art::idle().clone());
+            // A clip cancelled mid-download leaves its view behind: ask for it again
+            // once covers come back, instead of a view that never loads.
+            self.motion_views.clear();
+        } else if let Some(art) = self.hidden_art.take() {
+            // A hold still discards fresh answers: the palette as it was comes back.
+            self.track_art = Some(art);
+        }
+        self.request_art();
+        // The hold still owns the outgoing song's words: only the cover changes, not
+        // the incoming one's title, artist and length.
+        if let Some(shown) = self.shown().cloned() {
+            self.show_in_media(&shown);
+        }
     }
 
     pub(super) fn play_list(&mut self, tracks: Vec<Track>, start: usize) {
@@ -1165,13 +1201,15 @@ impl App {
     /// The playing track's title, artist and length for the system's media controls,
     /// with the listed track's art (what the app shows too).
     pub(super) fn show_in_media(&mut self, shown: &Track) {
-        let Some(track) = self.current().cloned() else { return };
         let Some(m) = &mut self.media else { return };
         // Windows fetches a cover URL on its own, through its own proxy setting only.
         let by_url = matches!(crate::proxy::active(), crate::proxy::Setting::System);
+        // The card's cover is the song it names: a handoff's outgoing song keeps its
+        // cover while it still owns the title, artist and length.
+        let track = shown;
         // A local song's cover is a file already: the OS reads it from where it is.
-        let local = crate::local::cover_file(&track.id).map(|p| format!("file://{}", p.display()));
-        let art = backend::art_url(&track);
+        let local = crate::local::cover_file(&track.id).filter(|_| !crate::covers::hidden()).map(|p| format!("file://{}", p.display()));
+        let art = if crate::covers::hidden() { None } else { backend::art_url(track) };
         let cover = local.as_deref().or_else(|| art.as_deref().filter(|_| by_url));
         m.set_track(&shown.title, &shown.artist_line(), shown.album.as_ref().map(|a| a.name.as_str()), cover, shown.duration);
         if !by_url && local.is_none() && let Some(url) = art {
@@ -1195,11 +1233,18 @@ impl App {
             return;
         }
         let Some(id) = self.playing_id().filter(|id| crate::jam::is_video_id(id) && !self.heatmaps.contains_key(*id)).map(str::to_owned) else { return };
-        // A few hundred bytes each: a long run's worth is let go at once.
-        if self.heatmaps.len() >= 500 {
-            self.heatmaps.clear();
-            self.likes.clear();
-        }
+        self.request_watch_info(id);
+    }
+
+    /// Ask for the "Most replayed" graph and like count of the video `id`, which aren't known.
+    pub(crate) fn request_watch_info(&mut self, id: String) {
+        // An Automix hold still shows the outgoing song and `heatmap` reads its graph
+        // for it, so a hover making room keeps both it and what plays.
+        let playing = self.playing_id().map(str::to_owned);
+        let outgoing = self.mix_hold().map(|h| h.track.id.clone());
+        let keep = [playing.as_deref(), outgoing.as_deref()].into_iter().flatten().collect::<Vec<_>>();
+        make_room(&mut self.heatmaps, &keep);
+        make_room(&mut self.likes, &keep);
         self.heatmaps.insert(id.clone(), None);
         self.likes.insert(id.clone(), None);
         self.backend.request(Req::Heatmap { video_id: id });
@@ -2079,12 +2124,43 @@ pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
     }
 }
 
+/// A few hundred bytes an entry: a long run's worth is let go at once, all but `keep`'s —
+/// what plays, and during an Automix hold the outgoing song still on screen.
+fn make_room<T>(map: &mut std::collections::HashMap<String, T>, keep: &[&str]) {
+    if map.len() >= 500 {
+        map.retain(|id, _| keep.contains(&id.as_str()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
-    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, restored_prefetch, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
+    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, make_room, needs_extras, plan_extras, restored_prefetch, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
     use crate::model::{Card, Shelf, ShelfKind, Target, Track};
+
+    #[test]
+    fn a_full_map_is_let_go_but_for_what_plays() {
+        let mut map: HashMap<String, u32> = (0..499).map(|i| (i.to_string(), i)).collect();
+        make_room(&mut map, &["7"]);
+        assert_eq!(map.len(), 499);
+        map.insert("499".into(), 499);
+        make_room(&mut map, &["7"]);
+        assert_eq!(map.into_iter().collect::<Vec<_>>(), [("7".to_owned(), 7)]);
+    }
+
+    /// An Automix hold shows the outgoing song while what plays names the incoming one:
+    /// a hover that makes room keeps both graphs.
+    #[test]
+    fn a_full_map_keeps_the_outgoing_song_of_a_mix_hold() {
+        let mut map: HashMap<String, u32> = (0..500).map(|i| (i.to_string(), i)).collect();
+        map.insert("500".into(), 500);
+        make_room(&mut map, &["7", "500"]);
+        let mut left: Vec<String> = map.into_keys().collect();
+        left.sort();
+        assert_eq!(left, vec!["500".to_owned(), "7".to_owned()]);
+    }
 
     fn segment_track(id: &str, music_video: bool, video: bool) -> Track {
         Track { id: id.to_owned(), music_video, video, ..Track::default() }
@@ -2236,7 +2312,7 @@ mod tests {
             lines: vec![Line { text: "\u{671d}".into(), ..Default::default() }],
             sync: Sync::Line, provider: Provider::BLyricsSynced, language: Some("ja".into()), songwriters: vec![], unison: None,
         };
-        let key = |id: &str| (id.to_owned(), "blyrics".to_owned(), "en".to_owned());
+        let key = |id: &str| (id.to_owned(), "blyrics".to_owned(), "en".to_owned(), None);
         let frame = |asked: &mut Option<ExtrasAsked>, id: &str, roman: bool, translate: bool| {
             let (settled, sent) = plan_extras(asked.as_ref(), key(id), roman, translate, || needs_extras(&lyrics, "en", roman, translate))?;
             *asked = Some(settled);
@@ -2267,6 +2343,12 @@ mod tests {
 
         // Other lyrics are checked afresh.
         assert_eq!(frame(&mut asked, "b", true, true), Some(true));
+
+        // Changing the fallback language asks again even for the same lyrics and target.
+        let with_fb = ("b".to_owned(), "blyrics".to_owned(), "en".to_owned(), Some("de".to_owned()));
+        let (settled, sent) = plan_extras(asked.as_ref(), with_fb.clone(), true, true, || true).unwrap();
+        assert!(sent);
+        assert!(plan_extras(Some(&settled), with_fb, true, true, || true).is_none());
 
         // With nothing missing (romanization shipped), romanization on asks nothing either.
         let mut shipped = lyrics.clone();

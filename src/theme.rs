@@ -541,6 +541,14 @@ pub fn set_rubber_band(ctx: &egui::Context, on: bool) {
     }
 }
 
+/// Settings › Appearance › Always show scrollbars: solid bars that never hide, over
+/// the floating ones that keep out of the way until scrolled.
+static ALWAYS_SHOW_SCROLLBARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_always_show_scrollbars(on: bool) -> bool {
+    ALWAYS_SHOW_SCROLLBARS.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
 /// Animate toward `target` (eased), keyed by `id`. Requests repaints while moving.
 pub fn anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, target: f32, secs: f32) -> f32 {
     ctx.animate_value_with_time(egui::Id::unique(id), target, secs * speed())
@@ -1235,9 +1243,23 @@ fn linux_fallback_candidates() -> Vec<(std::path::PathBuf, u32)> {
         ("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf", 0),
 
         ("/usr/share/fonts/google-noto-vf/NotoSansBengali[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf", 0),
+        ("/usr/share/fonts/google-noto-vf/NotoSansGurmukhi[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansGurmukhi-Regular.ttf", 0),
+        ("/usr/share/fonts/google-noto-vf/NotoSansGujarati[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansGujarati-Regular.ttf", 0),
+        ("/usr/share/fonts/google-noto-vf/NotoSansOriya[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansOriya-Regular.ttf", 0),
         ("/usr/share/fonts/google-noto-vf/NotoSansTamil[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf", 0),
         ("/usr/share/fonts/google-noto-vf/NotoSansTelugu[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf", 0),
+        ("/usr/share/fonts/google-noto-vf/NotoSansKannada[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf", 0),
+        ("/usr/share/fonts/google-noto-vf/NotoSansMalayalam[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf", 0),
         ("/usr/share/fonts/google-noto-vf/NotoSansKhmer[wght].ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf", 0),
 
         ("/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf", 0),
         ("/usr/share/fonts/google-noto-fonts/NotoSansSymbols2-Regular.ttf", 0),
@@ -1273,6 +1295,14 @@ fn linux_fallback_candidates() -> Vec<(std::path::PathBuf, u32)> {
         ("Noto Sans Hebrew:charset=05d0", '\u{05d0}'),
         ("Noto Sans Thai:charset=0e01", '\u{0e01}'),
         ("Noto Sans Devanagari:charset=0915", '\u{0915}'),
+        ("Noto Sans Bengali:charset=0995", '\u{0995}'),
+        ("Noto Sans Gurmukhi:charset=0a15", '\u{0a15}'),
+        ("Noto Sans Gujarati:charset=0a95", '\u{0a95}'),
+        ("Noto Sans Oriya:charset=0b15", '\u{0b15}'),
+        ("Noto Sans Tamil:charset=0b95", '\u{0b95}'),
+        ("Noto Sans Telugu:charset=0c15", '\u{0c15}'),
+        ("Noto Sans Kannada:charset=0c95", '\u{0c95}'),
+        ("Noto Sans Malayalam:charset=0d15", '\u{0d15}'),
         ("Noto Sans Symbols 2:charset=2192", '\u{2192}'),
     ];
 
@@ -1507,7 +1537,9 @@ pub fn install_style(ctx: &egui::Context) {
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(14.0, 7.0);
-        s.spacing.scroll = egui::style::ScrollStyle::floating();
+        // The floating bars hide until scrolled; "Always show scrollbars" gives them the
+        // solid, always-visible kind instead.
+        s.spacing.scroll = if ALWAYS_SHOW_SCROLLBARS.load(std::sync::atomic::Ordering::Relaxed) { egui::style::ScrollStyle::solid() } else { egui::style::ScrollStyle::floating() };
         // egui fades a scrolled list's edges in its own panel colour, square: over the app's
         // own backgrounds that's a dark band, showing at the corners of a rounded row.
         s.spacing.scroll.fade.strength = 0.0;

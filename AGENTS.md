@@ -36,22 +36,39 @@ takes the token as `GH_TOKEN` set in the same command as the call
 unless something truly feeds its stdin: it reads the token from
 standard input, and headless with nothing arriving it waits, then
 falls into the device-code web flow — either way the command hangs.
+`gh` itself is optional on this host (bootstrap's install of it is
+best-effort, and a session has started without it): everything it
+would do goes through the REST API with the token as a header —
+`curl -sL -H "Authorization: token $GH_TOKEN" https://api.github.com/…`
+(`-L`: the job-log endpoint answers with a redirect) — pulls, reviews,
+review and issue comments, check-runs and job logs alike, with the same
+never-in-the-repo rule. A PR pushed with the
+token runs the gates on GitHub Actions (see *Quick commands*): push,
+then read the checks back that way rather than running them here.
 One logical change per commit; lowercase prefixes (`feat:`, `fix:`, `perf:`,
 `port:`, `docs:`). Ports read `port: <subject> (ytm-rs <short-sha>, #<PR>)`
 — see the recent log.
 
 ---
 
-## Session start (this disk is wiped between sessions)
+## Session start (a small disk, kept between sessions)
 
-The workspace starts empty every session: no Rust toolchain, no `gh`, no
-`~/gtk-local`, nothing in `/tmp`. Only the repo survives (via clone), so
-everything the environment needs lives in the repo:
+The host keeps its `$HOME` between sessions — the toolchain,
+`~/.cargo`'s registry cache and `~/gtk-local` may already be there — but
+`gh` may be missing and the disk is small (~10 GB, a few GB free), so
+nothing may be left growing in `target/`. Only the repo comes back
+cleanly (via clone), so everything the environment needs lives in the
+repo:
 
 ```bash
 scripts/bootstrap.sh   # once per session, ~3–5 min: Rust (+ clippy), gh, ~/gtk-local
 . scripts/env.sh       # in EVERY shell that builds or runs the app
 ```
+
+`bootstrap.sh` runs in the foreground of its own command. Backgrounding it —
+`nohup` or `&`, especially behind a `&&` chain — kills it with the tool
+window and installs nothing (the backgrounding rule in docs/sandbox.md); a
+half-installed toolchain is what a stalled session looks like.
 
 Source `. scripts/env.sh` in **every** shell before building or testing, including
 one-off commands; the disk is wiped, so a fresh shell has no toolchain or
@@ -80,7 +97,22 @@ cargo test module_name:: # one module's tests
 cargo build              # target/debug/bitchord — run it with env.sh sourced
 ```
 
-The clippy gate above is the CI lint contract: run it before handing work over.
+The clippy gate above is the CI lint contract: `.github/workflows/check.yml`
+runs it — and the tests, and the release builds, on all three desktops — on
+every PR push. **Work handed over as a PR is verified there, not here**: the
+user's standing instruction is to push and let GitHub Actions run the gates
+(a local clippy or test on this host is a slow, disk-filling duplicate — a CI
+round costs less than the toolchain time it saves). Read the runs back through
+the API (`commits/<sha>/check-runs`, then the failing job's log) and fix what
+they name. The local gate stands for the patch hand-over, which no CI run
+follows, and for a warm quick check when one is already wanted.
+
+A syntax slip is the one thing worth catching before the push, and a
+parse-only pass finds it in seconds without building anything:
+`rustc --edition 2024 --crate-type lib --emit=metadata src/<file>.rs` — its
+unresolved-import errors are expected (it compiles the file alone); any
+other `error: …` it prints (expected, unclosed, unterminated, …) is the
+slip, named with its line.
 
 The gate cannot bite a plain warning, though. The bin carries pre-existing
 crate-level `#![allow(warnings)]` / `#![allow(clippy::all)]` (upstream debt,
@@ -144,7 +176,7 @@ test gates. When 0.5.x publishes, drop the vendor for the registry dep.
 
 ## The other docs (loaded only on demand — read the one you need)
 
-- `docs/sandbox.md` — the wiped-disk sandbox: what bootstrap installs, the
+- `docs/sandbox.md` — the small-disk sandbox: what bootstrap installs, the
   OOM flag, the 9p filesystem, expected durations. Read at session start.
 - `docs/repo-map.md` — which file owns what, plus the trap for new
   Settings sections. Read before exploring `src/`.
@@ -279,7 +311,11 @@ line, never sideways, and no item carries a label), the selection pill,
 the drag scrub and the covers; the foot (the update's badge and Settings)
 keeps its rows whatever the fold is doing; the divergences (hover instead
 of scroll, Search/Home always visible with the page's own, pinned covers)
-are listed at the top of that file.
+are listed at the top of that file; and the now-playing corner toggles'
+selection circle (`src/ui/nowplaying.rs`, `CornerPill` under the
+`corner_pill` shell) — the same `GlassPillMotion` on a two-segment trip,
+minus the drag and the glass-to-flat hand-off, for the circle wears its
+glass at rest.
 ---
 
 ## Porting from Sonora
@@ -329,6 +365,19 @@ Deliberate divergences a port or a cleanup must not quietly take out
   a frost of one colour reads exactly as the fallback film, so the
   sidebar and the queue drawer don't pay for the grab pass there. The
   island, dialogs, menus and cards always keep their blur.
+- **The player island's frost is sampled, not streamed** (`island_glass.rs`):
+  the pill re-reads the page under it only where that page can have moved —
+  input this frame, the pill's own glide, a zoom or a new tint, the frames
+  the bar wasn't drawn in (now playing over it, the window hidden), the
+  background swelling with the music, the artwork crossfading to new art, the
+  page's own input-less motions (a shelf's glide — a flick's coast, an arrow's
+  page-on — or a thumbnail fading in; frames with no input event in them,
+  landing on one that asks for no repaint) —
+  and otherwise once every 100 ms, the drift's own pace; the blur and the
+  upload are spared again when the read comes back the same. The read, the
+  blur and the upload ran on every frame before and were most of what the
+  browse view cost the CPU, so a port or a cleanup must not put them back
+  on every frame.
 - **Now playing's spectrum drops out the instant its close flight
   begins** (`nowplaying::overlay`): its strip is pinned to the sheet's
   foot and floored at 160 pt, so easing out over the 100 ms sink would
@@ -379,6 +428,34 @@ switches both.
   closed with no visible commit reads as if the comment was dismissed
   with no code change. GitHub-side comments that CodeRabbit does not own
   still need a reply-and-resolve after the fixing push.
+- **CodeRabbit reviews on a free-tier quota.** Its check can come back
+  `neutral` with "Review rate limited" instead of a review, and an
+  `@coderabbitai review` comment posted inside the limit window sits
+  unanswered too — that is the limit at work, not a lost ping, so don't
+  keep posting them. The quota clears on its own (a matter of hours); one
+  `@coderabbitai review` after it does re-reviews the newest head, and
+  that confirming pass resolves the threads it finds fixed. Until then
+  the PR waits on its review — the CI checks are independent of
+  CodeRabbit and can go green in the meantime.
+- **A PR whose branch has fallen behind main (mergeable: false) takes a
+  merge of main into it, never a rebase.** The review threads anchor to the
+  pushed commits; the merge keeps them, and the conflicts are resolved by
+  hand like a port's: keep the fork's hunk and re-apply main's change on
+  it, so neither feature is lost. Rewriting commits already pushed to the
+  PR — splitting, reordering, amending, anything that force-pushes — is
+  the same loss: GitHub re-anchors only the threads it can find again, so
+  don't rewrite what a review has already sat on.
+- **The same port carried by two open PRs (overlapping batches) takes its
+  fixes on both branches** — each is reviewed on its own diff. When one
+  of the two merges first, the survivor takes its merge of main, and each
+  of the duplicated port's colliding hunks is resolved by hand: main's
+  copy is the base — it carries the review round the branch's own copy
+  never got — and every change that exists only on the branch in that
+  hunk is re-applied on top of it, a review fix main lacks or any other
+  branch-only edit, so neither side is lost. Watch the auto-merge for
+  both-added duplicates (the same field, function or test added on both
+  sides in different places): it keeps both, and the crate no longer
+  compiles.
 - **One logical change per commit.** Do not bundle unrelated fixes (for
   example a retry, a seek fix, a reopen fix and a lint allow) into one
   "resolve review" commit. Split by concern.
