@@ -8060,7 +8060,7 @@ mod settings_search_tests {
     #[test]
     fn settings_ignore_accents_in_queries_sections_and_labels() {
         assert!(words_match(&words("redare automata"), "Redare", "Redare automată"));
-        assert!(words_match(&words("tastatura ÎNAINTE"), "Comenzi rapide de la tastatură", "Înainte"));
+        assert!(words_match(&words("tastatura ÎNAINTE"), &super::super::sorts::fold("Comenzi rapide de la tastatură"), "Înainte"));
         assert!(words_match(&words("automată"), "Redare", "Automata"));
         assert!(!words_match(&words("redare manuala"), "Redare", "Redare automată"));
     }

@@ -193,7 +193,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-fn sections() -> [(&'static str, SettingsTab); 41] {
+fn sections() -> [(&'static str, SettingsTab); 40] {
     use SettingsTab::*;
     [
         (tr!("settings-playback"), Playback),
@@ -209,7 +209,6 @@ fn sections() -> [(&'static str, SettingsTab); 41] {
         ("Source priority", Sources),
         ("Add a custom provider", Sources),
         ("Bitchord addons", Sources),
-        (tr!("settings-streaming-services"), Sources),
         ("Lyrics", Lyrics),
         (tr!("settings-appearance"), Appearance),
         ("Artist pages", Appearance),
@@ -824,8 +823,8 @@ mod tests {
                 }
             }
         }
-        // Every tab is listed as itself, so running it opens the tab.
-        for tab in SettingsTab::ALL {
+        // Every Settings tab is listed as itself, except Listen together (dock) and Transfer (inside Account).
+        for tab in SettingsTab::ALL.into_iter().filter(|&t| !matches!(t, SettingsTab::ListenTogether | SettingsTab::Transfer)) {
             assert!(sections().iter().any(|&(name, t)| t == tab && name == tab.label()), "{:?} isn't listed as its own tab", tab.label());
         }
         for (name, tab) in sections().into_iter().filter(|(name, tab)| *name != tab.label()) {
